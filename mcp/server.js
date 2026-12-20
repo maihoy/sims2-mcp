@@ -33,7 +33,7 @@ const SERVER_INFO = {
 const TOOLS = [
   {
     name: 'get_game_state',
-    description: 'Read live state of the currently loaded Sims 2 lot: clock, speed, pause/free-will status, active family & funds, lotHealth (fires, broken objects, dirty plumbing/appliances, dirty dishes/spoiled food, puddles, weeds, roaches, bills, clutter, fridge food units, vehicles), every Sim (id, name, age, location, motives, skills, personality, current interaction, queue), and relationships.',
+    description: 'Read live state of the currently loaded Sims 2 lot: clock, speed, pause/free-will status, active family & funds, lotHealth (fires, broken objects, dirty plumbing/appliances, dirty dishes/spoiled food, puddles, weeds, roaches, bills, clutter, fridge food units, vehicles), every Sim (id, name, age, location, motives, skills, personality, current interaction, queue), and relationships. The state is refreshed every 3 seconds of real time whatever the game speed is, so the faster the game runs the more often it has to be read: a lot can happen between two calls.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -87,7 +87,7 @@ const TOOLS = [
   },
   {
     name: 'push_interaction',
-    description: 'Queue a pie-menu interaction for a Sim on a target object (runs safely inside the game script thread via Controller - LLM Bridge). Only works while the game is unpaused. For Fridge food actions (Have a Snack / Have Meal / Serve Meal), pass p0 = object_id of a category-40 Food Menu item (from list_objects(category=40)).',
+    description: 'Queue a pie-menu interaction for a Sim on a target object (runs safely inside the game script thread via Controller - LLM Bridge). Only works while the game is unpaused (a paused game can only be unpaused by the player). For Fridge food actions (Have a Snack / Have Meal / Serve Meal), pass p0 = object_id of a category-40 Food Menu item (from list_objects(category=40)). With free will on, the game sometimes drops a queued interaction a few seconds later: check the Sim\'s queue afterwards, or switch free will off with set_global ("Free Will", 0).',
     inputSchema: {
       type: 'object',
       properties: {

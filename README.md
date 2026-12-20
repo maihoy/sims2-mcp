@@ -4,7 +4,7 @@ A live **Model Context Protocol** server for **The Sims 2 Legacy Collection**.
 
 It lets a language model in any MCP client (Claude Desktop, Cursor, OpenCode, Antigravity, …) watch a loaded lot in real time — every Sim's needs, mood, skills, hobbies, wants and fears, and the state of the house — and gently direct the Sims of the active household through their normal pie-menu interactions.
 
-The model plays like a co-player: it sees what you see, starts sensible or funny actions, comments through in-game notifications, and never touches visitors, shopkeepers or technical NPCs.
+The model plays like a co-player: it sees what you see, starts sensible or funny actions, comments through in-game notifications, and never touches visitors, shopkeepers or technical NPCs. It is a co-player or a commentator, not an autopilot: it will not take the Sims off your hands entirely — [why, below](#a-co-player-not-an-autopilot).
 
 - No npm dependencies: Node.js built-ins only.
 - Nothing is injected into the game process and nothing in the game's install folder is changed. The bridge talks through files and through the game's own scripting.
@@ -133,7 +133,19 @@ Ids of objects and Sims change when another lot is loaded; read them again with 
 - **Only members of the active household can be directed.** Visitors, unselectable Sims and technical NPCs are refused both by the server and by the controller in the game; they can still be the *target* of an interaction.
 - **No command is ever left for later.** If the game is not reporting (closed, loading) or is paused, nothing is sent. If the game stops answering half-way, the command is taken back. Leftovers of an earlier session are thrown away and listed in `bridge_status`.
 - **`run_cheat` runs any console command.** The server does not judge; the client and its prompt do.
-- **Free will** is left as the player set it. To make the model the only one who decides, call `set_global` with `"Free Will"` = `0`; it lasts until the lot is reloaded.
+## A co-player, not an autopilot
+
+For two reasons this server does **not** give the model full control of the Sims, and is not meant to. It does its job as a **commentator or a co-player**: it watches, comments, and now and then nudges a Sim towards something useful or funny.
+
+**Free will fights back.** With the game's free will on, a Sim now and then drops what the model has just queued: the interaction is accepted, shows in the queue — and a few seconds later it is gone, because an urgent need sent the Sim elsewhere on its own. This was seen twice on one lot with "Have a Snack" at the fridge. It can be switched off — `set_global` with `"Free Will"` = `0`, until the lot is reloaded — but from then on the model alone has to look after every need of every Sim, all day long, and then the second reason bites.
+
+**The model sees the game only when it looks.** It learns what is going on by calling `get_game_state`, and the state is refreshed every 3 seconds of real time, whatever the game speed is. Between two calls the game keeps running: at the top speed a game hour goes by in a handful of exchanges with the model, so a Sim can wake up, the carpool can come and go, or a fire can start before the model has reacted. What follows from this:
+
+- the faster the game runs, the more often the state has to be read;
+- before something that depends on time (work, school, a birth, a repair) it is better to slow the game down or to ask the player to pause it;
+- a pause is the player's: while the game is paused the model cannot queue interactions or change globals, because they go through the game's own script thread, which stands still. Unpausing is up to the player.
+
+So keep the game at a speed the model can keep up with, and let it read the state often. Then co-playing works well; an autopilot it is not.
 
 ## Limits and known gaps
 
