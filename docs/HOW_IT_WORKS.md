@@ -1,0 +1,69 @@
+# How it works
+
+A short technical description for people who want to change something. Everything below was read from the game's files and scripts or tried in the running game (The Sims 2 Legacy Collection, executable 1.18.0.189, TS2-Extender 1.0.0).
+
+## 1. Two channels into the game
+
+The game embeds **Lua 5.0**. TS2-Extender loads every `*.lua` from `<Documents>\EA Games\The Sims 2 Legacy\Lua\` and adds file functions, a cheat command function and per-frame callbacks. `bridge\zz_runner.lua` uses this to load the scripts from `llm_bridge\scripts\` and to reload them when `reload.txt` is not empty.
+
+**Per frame.** `bridge\scripts\zz_llm_probe.lua` is called on every frame update. Every 0.4 s it reads `llm_bridge\command.txt`; every 3 s it writes `state.txt` (clock, family, Sims, relationships, lot health); when a lot is loaded it writes `objects.txt`. It handles commands that are simple calls: `Note`, `Cheat`, `Motive`, `Cancel`, `Teleport`, `Loc`, `Objects`, `DumpObj`, `Ping`.
+
+**Game thread.** Running a game script from the frame callback (`RunTree`) crashes the game with an access violation (a null call inside `Sims2EP9.exe`), so anything that touches the simulation goes another way. A small global object, **`Controller - LLM Bridge`**, is created on every lot. Its script loops: it waits about a second of game time, then calls a Lua text through the **LUA primitive**. That Lua (`bridge\game_thread\zz_game_thread.lua`, read anew at every call) reads `llm_bridge\queue.txt` and answers in `queue_result.txt`. To queue an interaction it puts the parameters into temporaries and returns *true*; the script then runs **Push Interaction** itself and reports the result. This way the game's own script does the work at a moment when it is safe.
+
+The Lua text in the package is only a stub that loads the real script from the file, so the logic can be changed while the game runs.
+
+Commands of the game thread: `Push|sim|object|number[|p0|p1|p2|p3]`, `RunTree|name|objectId|p0|p1|p2`, `Cheat`, `Motive`, `SetPData|sim|field|value`, `SetGlob|name|value`, `GetGlob|name`, `Ping`.
+
+## 2. The controller object
+
+`tools\build-controller.js` builds `llm_bridge_controller.package` (9 resources, 2326 bytes). Its object definition is taken from the stock **`Accessory - Food - Utensil - Spatula - BBQ`** of the installed game. That accessory is already a *global* object (created on every lot), which is why it makes a good base. The builder writes a fixed list of fields to turn it into a controller and then checks that the result has the SHA-256 of the layout that is known to work, so a different revision of the game files cannot silently change the object.
+
+| Resource | Content |
+|---|---|
+| OBJD | Name, GUID, the fields above; no interaction table. |
+| OBJf | Function table with three slots: init → `0x1000`, main → `0x1001`, load → `0x1002`. |
+| BHAV `0x1000`, `0x1002` | Init and load: set the object's category to 914, as controllers do. |
+| BHAV `0x1001` | The loop: `Lot - Is CAS?` → in Create-A-Sim sleep long; otherwise `Idle 30 ticks` → LUA poll → on *true* call `Sub - Push With Params` → count → LUA report. |
+| BHAV `0x1003` | `Sub - Push With Params`: Stack Object := the Sim, Local 0 := the object, Push Interaction with the caller's four parameters. |
+| STR# `0x130` | "Lua Scripts", one entry `LLM` holding the stub. |
+
+Attributes of the object can be read from outside and show what it does: 0 = loop counter, 1 = last poll (1 = a command was waiting, 2 = none), 2 = interactions pushed.
+
+## 3. Push Interaction
+
+The primitive **0x0D** queues an interaction of an object for a Sim exactly as a click on the pie menu does: the line's test tree is run, priorities and the queue limit apply.
+
+- Operand `[0]`: the interaction number; `[3]` bit `0x10`: take it from the owner named in `[5]` and `[6..7]` instead.
+- Operand `[1]`: the parameter holding the object; `[3]` bit `0x02`: the object is in the local named by `[1]`.
+- Operand `[2]`: priority — 0 the Sim's own, 1 high (100), 2 low (20), 3 medium (50).
+- Operand `[3]` bit `0x08`: autonomous.
+- Operand `[14]` bit `0x01`: **the caller's parameters 0..3 become the arguments of the queued interaction.** Without it the arguments are zero, and many interactions refuse to start: the fridge's "Have a Snack", for one, begins with a check of parameter 0.
+- The Sim is the Stack Object. On refusal the caller's object data `0x34` says why: 1 no priority, 2 the test tree said no, 3 queue full, 4 sub-queue full, 6 not allowed now.
+
+**The interaction number is the string index of the line** in the object's pie-menu table (TTAB) — the index of its English name in the text table (TTAs) — not the position of the line. `get_object_actions` reads both tables from the packages.
+
+## 4. Simulator globals
+
+`GetSimulatorGlobal(index)` and `SetSimulatorGlobal(index, value)` are the game's own Lua functions (indexes 0 to 59). `30` is "Free Will": set to 0 the Sims do nothing on their own until the lot is reloaded. `16` "Speed" and `17` "Paused" tell whether the game runs.
+
+## 5. Who may be directed
+
+A Sim is controllable when their family is the active family and `Person Type`, `NPC Type`, `Unselectable Sim` and `Motives Static?` are all 0. This is checked by the server and once more by the controller's script, so a visitor or a technical NPC can never be given a command by mistake. They can be the *target* of a command.
+
+## 6. Lot health
+
+Read from object data in the per-frame script, after the game's own tests: broken = repair level above 0 on the lead tile of the object; dirty = dirty level of 100 or more; food left in a fridge = attribute 0 of the fridge.
+
+## 7. Live wants
+
+`tools\read_wants.cs` opens the running `Sims2EP9.exe` with `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` only. It finds the wants simulator object by three table pointers whose offsets do not move with ASLR (`0x00F79D98`, `0x00F79E9C`, `0x00F79EB0` in version 1.18.0.189) and walks its maps of wants, fears and lifetime wants. The texts come from `TSData\Res\Text\Wants.package`.
+
+## 8. Rules learned the hard way
+
+- **Never run game scripts from the per-frame callback.** Two crashes, same null call.
+- The game's Lua is **5.0**: no `...`, no `#t`, no hexadecimal numbers, no `string.match`, no method calls on strings. A script that does not compile is dropped without a word.
+- The LUA primitive needs flag `0x02` to look for the string table **in the object's own group**; without it the table is taken from the global group and someone else's function runs silently.
+- `WriteFile` throws a C++ exception when it cannot open the file, and Lua cannot catch that: the folder has to exist first.
+- Numbers printed by the game's Lua use the system's decimal separator (a comma in some languages): replace it before parsing.
+- The 32-bit game process can only be inspected with 32-bit tools or with functions that cross the bitness (as `read_wants.exe` does).
+- Never replace a package in `Downloads` while the game runs.

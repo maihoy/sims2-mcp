@@ -1,0 +1,597 @@
+#!/usr/bin/env node
+// Model Context Protocol (MCP) stdio server for The Sims 2 Legacy Collection.
+// Talks to the live game through TS2-Extender + llm_bridge_controller.package (<userDir>/llm_bridge)
+// and resolves pie-menu interaction IDs directly from Sims 2 TTAB/TTAs game packages.
+// Zero external npm dependencies (Node.js built-ins + ../tools/*).
+'use strict';
+
+const readline = require('readline');
+const path = require('path');
+const { BridgeClient, MOTIVE_MAP } = require('./bridge_client');
+const { ActionCatalog } = require('./catalog');
+const { WantsCatalog, readLiveWants } = require('./wants');
+
+const { findGameRoot, userDir } = require('../tools/paths');
+const userFolder = userDir();
+const BRIDGE_DIR = process.env.SIMS2_BRIDGE_DIR || path.join(userFolder, 'llm_bridge');
+const GAME_ROOT = process.env.SIMS2_GAME_ROOT || findGameRoot();
+const DOWNLOADS_DIR = process.env.SIMS2_DOWNLOADS_DIR || path.join(userFolder, 'Downloads');
+
+const bridge = new BridgeClient(BRIDGE_DIR);
+const catalog = new ActionCatalog(GAME_ROOT, DOWNLOADS_DIR);
+const wantsCatalog = new WantsCatalog(GAME_ROOT);
+
+// A command left in the folder by an earlier session (the game did not answer it) must not be the first
+// thing the game does when it is started: throw such leftovers away before anything else happens.
+bridge.sweepStaleCommands('server start');
+
+const SERVER_INFO = {
+  name: 'sims2-mcp',
+  version: '0.3.1',
+};
+
+const TOOLS = [
+  {
+    name: 'get_game_state',
+    description: 'Read live state of the currently loaded Sims 2 lot: clock, speed, pause/free-will status, active family & funds, lotHealth (fires, broken objects, dirty plumbing/appliances, dirty dishes/spoiled food, puddles, weeds, roaches, bills, clutter, fridge food units, vehicles), every Sim (id, name, age, location, motives, skills, personality, current interaction, queue), and relationships.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_sim_wants',
+    description: 'Read LIVE Wants, Fears, Locked flags, and Lifetime Wants directly from Sims2EP9.exe memory (read-only PROCESS_VM_READ, ASLR-safe). By default returns all controllable household Sims on the active lot; optionally filter by sim_id or neighbor_id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sim_id: { type: 'integer', description: 'Optional Sim object ID on the lot (from get_game_state).' },
+        neighbor_id: { type: 'integer', description: 'Optional Sim neighbor ID.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_objects',
+    description: 'List objects on the active lot with condition fields (dirty, broken, repairLevel, foodUnits, leadTile, location). By default hides internal/off-lot controllers (room=-1) unless include_hidden=true or category/query is provided. Use category=40 for hidden Food Menu object IDs (p0 for Fridge interactions), or broken_only/dirty_only to find items needing repair/cleaning.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        refresh: { type: 'boolean', description: 'Ask the live game to re-dump objects.txt before reading (use when objects or visitors were added/removed).' },
+        query: { type: 'string', description: 'Case-insensitive substring filter on object name (e.g. "Fridge", "Toilet", "Chips").' },
+        room: { type: 'integer', description: 'Filter by room ID (e.g. 0, 1; -1 = off-lot/hidden controllers).' },
+        category: { type: 'integer', description: 'Filter by Sims 2 object category (e.g. 40 = Food Menu items for Fridge submenus, 24 = Fridge, 5 = Toilet).' },
+        broken_only: { type: 'boolean', description: 'Only return broken objects (repairLevel > 0).' },
+        dirty_only: { type: 'boolean', description: 'Only return dirty objects (dirty >= 100).' },
+        lead_only: { type: 'boolean', description: 'Skip non-lead tiles of multi-tile objects.' },
+        include_hidden: { type: 'boolean', description: 'Include room=-1 internal controllers and invisible objects (default false).' },
+        limit: { type: 'integer', description: 'Maximum objects to return (default 80).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_object_actions',
+    description: 'Look up pie-menu interactions (action_id + English name) for an object or Sim from Sims 2 TTAB/TTAs tables (including PersonGlobals for Sims and semiGlobal fallback for CC objects). Provide either object_id (from list_objects) or guid (decimal or 0xHEX).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object_id: { type: 'integer', description: 'Object or Sim ID on the current lot (from list_objects / get_game_state).' },
+        guid: { type: 'string', description: 'Object GUID in hex (e.g. "0x10F0FEE3") or decimal.' },
+        query: { type: 'string', description: 'Optional case-insensitive substring or regex filter on action name (recommended for Sims, which have 150+ social actions).' },
+        include_debug: { type: 'boolean', description: 'Include debug/cheat interactions starting with "*" (default false).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'push_interaction',
+    description: 'Queue a pie-menu interaction for a Sim on a target object (runs safely inside the game script thread via Controller - LLM Bridge). Only works while the game is unpaused. For Fridge food actions (Have a Snack / Have Meal / Serve Meal), pass p0 = object_id of a category-40 Food Menu item (from list_objects(category=40)).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sim_id: { type: 'integer', description: 'Sim object ID (from get_game_state).' },
+        object_id: { type: 'integer', description: 'Target object ID (from list_objects).' },
+        action_id: { type: 'integer', description: 'Interaction stringIndex from get_object_actions (e.g. 0 for Toilet "Use" or Fridge "Have a Snack").' },
+        p0: { type: 'integer', description: 'Optional BHAV Param 0 (e.g. Food Menu object ID for Fridge submenu actions). Default 0.' },
+        p1: { type: 'integer', description: 'Optional BHAV Param 1. Default 0.' },
+        p2: { type: 'integer', description: 'Optional BHAV Param 2. Default 0.' },
+        p3: { type: 'integer', description: 'Optional BHAV Param 3. Default 0.' },
+      },
+      required: ['sim_id', 'object_id', 'action_id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'cancel_interaction',
+    description: 'Cancel a queued interaction on a Sim by queue index (0 = first queued waiting interaction).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sim_id: { type: 'integer', description: 'Sim object ID.' },
+        queue_index: { type: 'integer', description: 'Queued interaction index (0-based).' },
+      },
+      required: ['sim_id', 'queue_index'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'cancel_current_interaction',
+    description: 'Interrupt/stop a Sim\'s currently running interaction (e.g. reading a skill book or sleeping) by lowering active Priority and pushing the game\'s Cancel Interaction (33) onto the Sim. Runs in game thread (unpaused).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sim_id: { type: 'integer', description: 'Sim object ID.' },
+      },
+      required: ['sim_id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'set_motive',
+    description: 'Directly set a Sim motive value (-100 to 100). Motive can be a name (Energy, Comfort, Hunger, Hygiene, Bladder, Environment, Social, Fun, Mood) or numeric motive ID.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sim_id: { type: 'integer', description: 'Sim object ID.' },
+        motive: { type: 'string', description: 'Motive name (Hunger, Energy, Bladder, Hygiene, Comfort, Social, Fun, Environment, Mood) or numeric ID.' },
+        value: { type: 'number', description: 'Target value from -100 to 100.' },
+      },
+      required: ['sim_id', 'motive', 'value'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'set_global',
+    description: 'Write a Sims 2 SimulatorGlobal (runs in game thread, unpaused). Useful for toggling "Free Will" (0/1), "Speed" (1/2/3), etc.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'SimulatorGlobal name (e.g. "Free Will", "Speed") or numeric index (0..59).' },
+        value: { type: 'integer', description: 'Integer value to set.' },
+      },
+      required: ['name', 'value'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_global',
+    description: 'Read a Sims 2 SimulatorGlobal by name or index (runs in game thread, unpaused).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'SimulatorGlobal name (e.g. "Free Will", "Hour", "Speed") or numeric index (0..59).' },
+      },
+      required: ['name'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'show_notification',
+    description: 'Display a text notification banner in the corner of the Sims 2 screen.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Message text to display.' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'run_cheat',
+    description: 'Execute a Sims 2 cheat console command (e.g. "kaching", "maxmotives", "boolProp testingCheatsEnabled true").',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'Cheat command string.' },
+      },
+      required: ['command'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'teleport_object',
+    description: 'Move a Sim or object to a specific tile coordinate on the lot.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object_id: { type: 'integer', description: 'Object or Sim ID.' },
+        x: { type: 'number', description: 'X coordinate.' },
+        y: { type: 'number', description: 'Y coordinate.' },
+        level: { type: 'integer', description: 'Floor level (0 = ground floor).' },
+        rotation: { type: 'integer', description: 'Rotation value (default 0).' },
+      },
+      required: ['object_id', 'x', 'y', 'level'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'bridge_status',
+    description: 'Check bridge health, controller object loop counters (attributes 0..2), and optionally hot-reload Lua bridge scripts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reload_scripts: { type: 'boolean', description: 'Trigger hot-reload of llm_bridge/scripts via reload.txt.' },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+function okJson(data) {
+  return {
+    content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
+  };
+}
+
+function errText(msg, extra) {
+  return {
+    isError: true,
+    content: [{ type: 'text', text: extra ? JSON.stringify({ error: msg, ...extra }, null, 2) : String(msg) }],
+  };
+}
+
+function sanitizeArg(s) {
+  return String(s).replace(/[\r\n|]/g, ' ').trim();
+}
+
+function assertControllableSim(simId) {
+  const st = bridge.getState();
+  if (!st || !Array.isArray(st.sims)) return null;
+  if (!st.gameRunning) {
+    return errText(`Refused, nothing was sent to the game: the game is not reporting (state.txt is ${st.stateAgeSeconds}s old). Start Sims 2 and load a lot first.`);
+  }
+  const sim = st.sims.find(s => s.id === Number(simId));
+  if (!sim) {
+    return errText(`Refused: Sim ID ${simId} is not on the lot (cannot control unknown or off-lot Sim).`);
+  }
+  if (!sim.controllable) {
+    return errText(
+      `Refused: Sim ${sim.id} (${sim.name || 'unnamed'}) is a ${sim.role} (familyId=${sim.familyId}, personType=${sim.personType}, unselectable=${sim.unselectable}, npcType=${sim.npcType}) and NOT a controllable member of active family ${st.family ? st.family.id : '?'}.`,
+      { sim }
+    );
+  }
+  return null;
+}
+
+async function handleTool(name, args = {}) {
+  switch (name) {
+    case 'get_game_state': {
+      return okJson(bridge.getState());
+    }
+
+    case 'get_sim_wants': {
+      const st = bridge.getState();
+      if (!st.gameRunning) return errText(`The game is not reporting (state.txt is ${st.stateAgeSeconds}s old): Sims2EP9.exe has to run on a lot to read wants from it.`);
+      const simNames = {};
+      const allSims = (st && Array.isArray(st.sims)) ? st.sims : [];
+      for (const s of allSims) {
+        if (s.neighborId) simNames[s.neighborId] = s.name;
+      }
+      let nids = [];
+      if (typeof args.neighbor_id === 'number') {
+        nids = [args.neighbor_id];
+      } else if (typeof args.sim_id === 'number') {
+        const s = allSims.find(x => x.id === args.sim_id);
+        if (!s || !s.neighborId) return errText(`Sim ID ${args.sim_id} not found on the lot.`);
+        nids = [s.neighborId];
+      } else {
+        nids = allSims.filter(s => s.controllable && s.neighborId).map(s => s.neighborId);
+      }
+      const res = readLiveWants(nids, wantsCatalog, simNames);
+      if (!res.ok) return errText(res.error || 'Failed to read live wants', res);
+      return okJson(res);
+    }
+
+    case 'list_objects': {
+      if (args.refresh) {
+        const r = await bridge.sendCmd('Objects', 10);
+        if (!r.ok) return errText(r.error);
+      }
+      const data = bridge.getObjects();
+      if (data.error) return errText(data.error);
+
+      const query = args.query ? String(args.query).toLowerCase() : null;
+      const hasRoom = typeof args.room === 'number';
+      const hasCat = typeof args.category === 'number';
+      const includeHidden = Boolean(args.include_hidden) || hasRoom || hasCat || Boolean(query);
+      const limit = typeof args.limit === 'number' && args.limit > 0 ? args.limit : 80;
+
+      const filtered = data.objects.filter(o => {
+        if (!includeHidden && o.room === -1) return false;
+        if (hasRoom && o.room !== args.room) return false;
+        if (hasCat && o.category !== args.category) return false;
+        if (args.broken_only && !o.broken) return false;
+        if (args.dirty_only && !(o.dirty >= 100)) return false;
+        if (args.lead_only && o.leadTile && o.leadTile !== o.id) return false;
+        if (query && !o.name.toLowerCase().includes(query)) return false;
+        return true;
+      });
+
+      return okJson({
+        ageSeconds: data.ageSeconds,
+        totalOnLot: data.totalCount,
+        matched: filtered.length,
+        shown: Math.min(filtered.length, limit),
+        objects: filtered.slice(0, limit),
+      });
+    }
+
+    case 'get_object_actions': {
+      if (!GAME_ROOT) return errText('The Sims 2 Legacy Collection was not found on this computer: set SIMS2_GAME_ROOT to its folder (the one that holds Base, EP1..EP9) in the MCP server configuration.');
+      let guidInput = args.guid;
+      let lotObj = null;
+      if (typeof args.object_id === 'number') {
+        const objs = bridge.getObjects();
+        lotObj = (objs.objects || []).find(o => o.id === args.object_id);
+        if (!lotObj) {
+          return errText(`Object ID ${args.object_id} not found in objects.txt (try list_objects with refresh=true).`);
+        }
+        guidInput = lotObj.guid;
+      }
+
+      let info;
+      if (lotObj && lotObj.isPerson) {
+        info = catalog.lookupPersonActions();
+      } else {
+        if (guidInput === undefined || guidInput === null) {
+          return errText('Provide either object_id or guid.');
+        }
+        info = catalog.lookup(guidInput, true);
+        // the game reports ids for a few objects that no definition carries: look the object up by its name
+        if (!info.found && lotObj && lotObj.name && !/^\?+$/.test(lotObj.name)) {
+          const byName = catalog.lookupByName(lotObj.name);
+          if (byName) info = { ...byName, note: `Found by its name: the game reports GUID ${lotObj.guidHex} for this object, but no definition has that id (the definition's is ${byName.guidHex}).` };
+        }
+      }
+      if (!info.found) return errText(info.error, info);
+
+      let actions = args.include_debug ? info.actions : info.actions.filter(a => !a.debug_only);
+      if (args.query) {
+        let re = null;
+        try { re = new RegExp(args.query, 'i'); } catch { re = null; }
+        const qLower = String(args.query).toLowerCase();
+        actions = actions.filter(a => (re ? re.test(a.name) : a.name.toLowerCase().includes(qLower)));
+      }
+      return okJson({
+        ...(lotObj ? {
+          object_id: lotObj.id,
+          lot_name: lotObj.name,
+          room: lotObj.room,
+          category: lotObj.category,
+          isPerson: lotObj.isPerson,
+          ...(lotObj.broken ? { broken: true, repairLevel: lotObj.repairLevel } : {}),
+          ...(lotObj.dirty ? { dirty: lotObj.dirty } : {}),
+          ...(lotObj.foodUnits !== undefined ? { foodUnits: lotObj.foodUnits } : {}),
+        } : {}),
+        name: info.name,
+        ...(info.guidHex ? { guidHex: info.guidHex } : {}),
+        semiGlobal: info.semiGlobal,
+        source: info.source,
+        ...(info.hint ? { hint: info.hint } : {}),
+        ...(info.note ? { note: info.note } : {}),
+        totalMatched: actions.length,
+        actions,
+      });
+    }
+
+    case 'push_interaction': {
+      const { sim_id, object_id, action_id } = args;
+      for (const [field, value] of [['sim_id', sim_id], ['object_id', object_id], ['action_id', action_id]]) {
+        if (!Number.isInteger(value)) return errText(`Refused, nothing was sent to the game: "${field}" must be a whole number, got ${JSON.stringify(value) ?? 'nothing'}.`);
+      }
+      if (action_id < 0) return errText('Refused, nothing was sent to the game: "action_id" cannot be negative.');
+      const guardErr = assertControllableSim(sim_id);
+      if (guardErr) return guardErr;
+      const p0 = Number.isInteger(args.p0) ? args.p0 : 0;
+      const p1 = Number.isInteger(args.p1) ? args.p1 : 0;
+      const p2 = Number.isInteger(args.p2) ? args.p2 : 0;
+      const p3 = Number.isInteger(args.p3) ? args.p3 : 0;
+      const hasParams = p0 !== 0 || p1 !== 0 || p2 !== 0 || p3 !== 0;
+      const cmd = hasParams
+        ? `Push|${sim_id}|${object_id}|${action_id}|${p0}|${p1}|${p2}|${p3}`
+        : `Push|${sim_id}|${object_id}|${action_id}`;
+      const res = await bridge.sendGameThreadCmd(cmd, 25);
+      if (!res.ok) return errText(res.reason || res.error || 'Push failed', res);
+      return okJson({ ok: true, command: cmd, result: res.raw });
+    }
+
+    case 'cancel_interaction': {
+      const guardErr = assertControllableSim(args.sim_id);
+      if (guardErr) return guardErr;
+      const res = await bridge.sendCmd(`Cancel|${args.sim_id}|${args.queue_index}`, 10);
+      if (!res.ok) return errText(res.error);
+      return okJson({ ok: true, result: res.raw });
+    }
+
+    case 'cancel_current_interaction': {
+      const guardErr = assertControllableSim(args.sim_id);
+      if (guardErr) return guardErr;
+      const r1 = await bridge.sendGameThreadCmd(`SetPData|${args.sim_id}|Priority|1`, 25);
+      const r2 = await bridge.sendGameThreadCmd(`Push|${args.sim_id}|${args.sim_id}|33`, 25);
+      if (!r2.ok) return errText(r2.reason || r2.error || 'Cancel push failed', { setPriority: r1, pushCancel: r2 });
+      return okJson({ ok: true, setPriority: r1.raw, pushCancel: r2.raw });
+    }
+
+    case 'set_motive': {
+      const guardErr = assertControllableSim(args.sim_id);
+      if (guardErr) return guardErr;
+      let mid = Number(args.motive);
+      if (!Number.isInteger(mid)) {
+        mid = MOTIVE_MAP[String(args.motive).toLowerCase().trim()];
+      }
+      if (!Number.isInteger(mid)) {
+        return errText(`Unknown motive "${args.motive}". Valid names: ${Object.keys(MOTIVE_MAP).join(', ')}`);
+      }
+      const val = Math.max(-100, Math.min(100, Number(args.value)));
+      const res = await bridge.sendCmd(`Motive|${args.sim_id}|${mid}|${val}`, 10);
+      if (!res.ok) return errText(res.error);
+      return okJson({ ok: true, result: res.raw });
+    }
+
+    case 'set_global': {
+      const gname = sanitizeArg(args.name);
+      const res = await bridge.sendGameThreadCmd(`SetGlob|${gname}|${Math.trunc(args.value)}`, 25);
+      if (!res.ok) return errText(res.error || 'SetGlob failed', res);
+      return okJson({ ok: true, result: res.raw });
+    }
+
+    case 'get_global': {
+      const gname = sanitizeArg(args.name);
+      const res = await bridge.sendGameThreadCmd(`GetGlob|${gname}`, 25);
+      if (!res.ok) return errText(res.error || 'GetGlob failed', res);
+      return okJson({ ok: true, result: res.raw });
+    }
+
+    case 'show_notification': {
+      const text = sanitizeArg(args.text);
+      const res = await bridge.sendCmd(`Note|${text}`, 10);
+      if (!res.ok) return errText(res.error);
+      return okJson({ ok: true, result: res.raw });
+    }
+
+    case 'run_cheat': {
+      const cmd = sanitizeArg(args.command);
+      const res = await bridge.sendCmd(`Cheat|${cmd}`, 10);
+      if (!res.ok) return errText(res.error);
+      return okJson({ ok: true, result: res.raw });
+    }
+
+    case 'teleport_object': {
+      const rot = Number.isInteger(args.rotation) ? args.rotation : 0;
+      if (!Number.isInteger(args.object_id) || !Number.isFinite(args.x) || !Number.isFinite(args.y) || !Number.isInteger(args.level)) {
+        return errText('Refused, nothing was sent to the game: object_id and level must be whole numbers, x and y numbers.');
+      }
+      const res = await bridge.sendCmd(`Teleport|${args.object_id}|${args.x}|${args.y}|${args.level}|${rot}`, 10);
+      if (!res.ok) return errText(res.error);
+      return okJson({ ok: true, result: res.raw });
+    }
+
+    case 'bridge_status': {
+      const out = { bridgeDir: BRIDGE_DIR, gameRoot: GAME_ROOT, gameRootFound: Boolean(GAME_ROOT) };
+      if (args.reload_scripts) {
+        out.reload = await bridge.reloadScripts(10);
+      }
+      const st = bridge.getState();
+      out.gameRunning = Boolean(st.gameRunning);
+      out.stateAgeSeconds = st.stateAgeSeconds;
+      out.paused = st.clock ? st.clock.paused : null;
+      out.freeWill = st.clock ? st.clock.freeWill : null;
+      out.loader = (bridge.readRaw('loader.txt') || '').trim();
+      out.threadError = (bridge.readRaw('thread_error.txt') || '').trim() || null;
+      out.staleCommandsDiscarded = bridge.discarded;
+
+      const objs = bridge.getObjects();
+      const ctrl = (objs.objects || []).find(o => o.name === 'Controller - LLM Bridge');
+      if (ctrl && out.gameRunning) {
+        out.controllerObjectId = ctrl.id;
+        const dumpRes = await bridge.sendCmd(`DumpObj|${ctrl.id}`, 8);
+        if (dumpRes.ok) {
+          const dumpTxt = bridge.readRaw('dump.txt') || '';
+          const am = /^attributes:\s*(.*)$/m.exec(dumpTxt);
+          if (am) out.controllerAttributes = am[1].trim();
+        }
+      } else {
+        out.controllerObjectId = ctrl ? ctrl.id : null;
+      }
+      return okJson(out);
+    }
+
+    default:
+      return errText(`Unknown tool: ${name}`);
+  }
+}
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}
+
+async function handleRequest(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  const { id, method, params } = msg;
+
+  // Notifications have no id
+  if (id === undefined || id === null) {
+    return;
+  }
+
+  try {
+    if (method === 'initialize') {
+      const clientVersion = params && params.protocolVersion ? params.protocolVersion : '2024-11-05';
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: clientVersion,
+          capabilities: {
+            tools: {},
+          },
+          serverInfo: SERVER_INFO,
+        },
+      });
+      return;
+    }
+
+    if (method === 'ping') {
+      send({ jsonrpc: '2.0', id, result: {} });
+      return;
+    }
+
+    if (method === 'tools/list') {
+      send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+      return;
+    }
+
+    if (method === 'tools/call') {
+      const toolName = params && params.name;
+      const toolArgs = (params && params.arguments) || {};
+      const result = await handleTool(toolName, toolArgs);
+      send({ jsonrpc: '2.0', id, result });
+      return;
+    }
+
+    if (method === 'resources/list') {
+      send({ jsonrpc: '2.0', id, result: { resources: [] } });
+      return;
+    }
+
+    if (method === 'prompts/list') {
+      send({ jsonrpc: '2.0', id, result: { prompts: [] } });
+      return;
+    }
+
+    send({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    });
+  } catch (err) {
+    send({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32603, message: err && err.message ? err.message : String(err) },
+    });
+  }
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', line => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error: ' + err.message } });
+    return;
+  }
+  handleRequest(parsed);
+});
+
+// When the server goes away, commands still waiting for the game are taken back (see bridge_client.js).
+rl.on('close', () => { bridge.discardPending(); });
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => { bridge.discardPending(); process.exit(0); });
+}

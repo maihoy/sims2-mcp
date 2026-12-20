@@ -1,0 +1,17 @@
+Lua 5.0.3 — the Lua version embedded in The Sims 2 ("$Lua: Lua 5.0 Copyright (C) 1994-2003 Tecgraf, PUC-Rio").
+Use it to check bridge scripts BEFORE asking for a game restart: the game silently drops scripts that do not compile.
+
+  luac50.exe -p script.lua      syntax check only (exit code 0 = ok)
+  lua50.exe script.lua          run (the game's Lua is sandboxed, this one is not)
+  ..\mock\mock-test.cmd          run the bridge scripts against a pretend game (run_mock.lua)
+
+Built from the original sources: https://www.lua.org/ftp/lua-5.0.3.tar.gz
+  191 384 bytes, sha256 1193a61b0e08acaa...
+  with the MSVC of this machine (Visual Studio 2022) through build-lua50.cmd:
+    1. put the extracted folder lua-5.0.3\ next to build-lua50.cmd
+       (tar.exe -xzf lua-5.0.3.tar.gz --exclude "lua-5.0.3/test*"  - the test folder holds Unix symlinks)
+    2. run build-lua50.cmd  ->  lua-5.0.3\_out\lua50.exe and luac50.exe
+
+What Lua 5.0 does not have (compared with 5.1): "..." in functions (use the `arg` table), hexadecimal numbers,
+the "#" length operator (use table.getn), string.match / gmatch, load() (use loadstring), goto,
+and method calls on strings: ("s"):gsub(...) fails with "attempt to index a string value" - use string.gsub(s, ...).

@@ -1,0 +1,20 @@
+# binaries that are built, not stored
+*.exe
+*.dll
+*.obj
+*.package
+bridge/out/
+
+# the Lua sources for the optional developer build (tools\lua50\BUILD.txt)
+tools/lua50/lua-5.0.3/
+tools/lua50/_obj/
+tools/lua50/_out/
+
+# reports of a running game, if a bridge folder is ever copied here
+llm_bridge/
+backups/
+reports/
+*.dmp
+
+node_modules/
+*.log
