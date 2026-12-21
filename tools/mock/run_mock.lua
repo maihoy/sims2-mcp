@@ -2,6 +2,7 @@
 -- usage (see mock-test.cmd): lua50 run_mock.lua <zz_runner.lua> <workDir>
 -- <workDir> plays the user directory: it must contain llm_bridge\scripts\*.lua and gets all report files.
 -- <workDir>\scripts.lst lists those script paths (one per line), because plain Lua cannot list folders.
+-- The exit code is the number of failed checks (the lines marked FAIL).
 
 local runnerPath, work = arg[1], arg[2]
 assert(runnerPath and work, "usage: lua50 run_mock.lua <zz_runner.lua> <workDir>")
@@ -109,6 +110,13 @@ function RunTree(name, oid, a, b, c) table.insert(MOCK.runTrees, { name = name, 
 function ExecuteCommand(cmd) table.insert(MOCK.cheats, cmd) end
 
 -- ---------- the scenario ----------
+local bad = 0
+local function expect(label, got, want)
+	local ok = tostring(got) == tostring(want)
+	if not ok then bad = bad + 1 end
+	print(string.format("[mock] %-54s %s  (got %s, expected %s)", label, ok and "ok  " or "FAIL", tostring(got), tostring(want)))
+end
+local function has(s, part) return string.find(s or "", part, 1, true) ~= nil end
 local function countCallbacks()
 	local n = 0
 	for _, _ in pairs(MOCK.callbacks) do n = n + 1 end
@@ -117,7 +125,9 @@ end
 local function fire(d, a1)
 	for _, cb in pairs(MOCK.callbacks) do if cb.d == d then cb.fn(a1) end end
 end
+local function squash(s) return (string.gsub(string.gsub(s or "", "%s+", " "), "%s+$", "")) end	-- Lua 5.0: no "s:gsub(...)", only string.gsub(s, ...)
 
+local bridge = work .. "/llm_bridge/"
 dofile(runnerPath)
 print("[mock] runner loaded; callbacks registered: " .. countCallbacks())
 fire(Delegates.OnLotLoaded)
@@ -125,24 +135,79 @@ fire(Delegates.OnFrameUpdate, 2.5)
 fire(Delegates.OnFrameUpdate, 2.5)
 print("[mock] after a lot load and 5 seconds: callbacks " .. countCallbacks())
 local function run(c)
-	writeAll(work .. "/llm_bridge/command.txt", c .. "\n")
+	writeAll(bridge .. "result.txt", "(no result)")
+	writeAll(bridge .. "command.txt", c .. "\n")
 	fire(Delegates.OnFrameUpdate, 2.5)
 	fire(Delegates.OnFrameUpdate, 2.5)
-	print("[mock] " .. string.gsub(readAll(work .. "/llm_bridge/result.txt") or "(no result)", "\n", "  "))
+	local r = readAll(bridge .. "result.txt") or "(no result)"
+	print("[mock] " .. string.gsub(r, "\n", "  "))
+	return r
 end
+local function reloadScripts()
+	writeAll(bridge .. "reload.txt", "x")
+	fire(Delegates.OnFrameUpdate, 2.5)
+	fire(Delegates.OnFrameUpdate, 2.5)
+end
+
 for _, c in ipairs({ "Ping", "Note|hello", "Cheat|motherlode", "Motive|21|7|55", "Cancel|21|0", "Loc|21", "Teleport|21|5|6|0|90", "RunTree|Interaction - Eat|13|0|0|0", "nonsense" }) do run(c) end
 local before = countCallbacks()
-writeAll(work .. "/llm_bridge/reload.txt", "x")
-fire(Delegates.OnFrameUpdate, 2.5)
-fire(Delegates.OnFrameUpdate, 2.5)
+reloadScripts()
 print("[mock] after a reload: callbacks " .. countCallbacks() .. " (before: " .. before .. "), RunTree calls: " .. table.getn(MOCK.runTrees) .. ", cheats: " .. table.getn(MOCK.cheats))
+
+-- commands with a stamp: "@<seconds>|<command>". The wall clock is ours.
+MOCK.now = 1800000000
+os.time = function() return MOCK.now end
+local function stamped(c, secondsAgo) return "@" .. (MOCK.now - (secondsAgo or 0)) .. "|" .. c end
+expect("a stamped command runs", squash(run(stamped("Ping"))), "command: Ping result: pong END")
+MOCK.note = nil
+local r = run(stamped("Note|too old", 16))
+expect("a command 16 s old is not run", MOCK.note, nil)
+expect("... and is refused with its age", squash(r), "command: Note|too old result: REFUSED: the command is 16 s old (more than 15 s): it was left behind by a session that is gone, and is not run END")
+expect("command.txt is emptied for it", readAll(bridge .. "command.txt"), "")
+MOCK.note = nil
+run(stamped("Note|just in time", 15))
+expect("a command 15 s old still runs", MOCK.note, "just in time")
+MOCK.note = nil
+run(stamped("Note|from the future", -60))
+expect("a command with a stamp in the future is not run", MOCK.note, nil)
+MOCK.note = nil
+run("Note|no stamp")
+expect("a command without a stamp runs as before", MOCK.note, "no stamp")
+MOCK.cheats = {}
+run(stamped("Cheat|motherlode", 600))
+expect("a cheat 10 minutes old is not run", table.getn(MOCK.cheats), 0)
+MOCK.moved = nil
+run(stamped("Teleport|21|5|6|0|90", 600))
+expect("a teleport 10 minutes old is not run", MOCK.moved, nil)
+fire(Delegates.OnFrameUpdate, 3.5)
+expect("state.txt tells the clock and the age limit", has(readAll(bridge .. "state.txt"), "bridge: clock os.time  command max age 15 s"), true)
+
+-- the same without any clock in the game's Lua: nothing is checked, and state.txt says so
+local realOs = os
+os = nil
+reloadScripts()
+local loader = readAll(bridge .. "loader.txt") or ""
+expect("the scripts load without a clock", has(loader, "ERROR"), false)
+fire(Delegates.OnFrameUpdate, 3.5)
+expect("state.txt says that there is no clock", has(readAll(bridge .. "state.txt"), "bridge: clock none"), true)
+MOCK.note = nil
+run("@" .. (MOCK.now - 600) .. "|Note|old, no clock")
+expect("without a clock an old command runs as before", MOCK.note, "old, no clock")
+os = realOs
+reloadScripts()
+fire(Delegates.OnFrameUpdate, 3.5)
+expect("with the clock back, state.txt names it again", has(readAll(bridge .. "state.txt"), "bridge: clock os.time"), true)
+MOCK.note = nil
+run(stamped("Note|still refused", 600))
+expect("and an old command is refused again", MOCK.note, nil)
+
 for _, name in ipairs({ "loader.txt", "state.txt", "result.txt" }) do
-	local s = readAll(work .. "/llm_bridge/" .. name)
+	local s = readAll(bridge .. name)
 	print("---- " .. name .. " ----")
 	print(s or "(missing)")
 end
 for _, name in ipairs({ "tables.txt", "objects.txt", "error.txt" }) do
-	local s = readAll(work .. "/llm_bridge/" .. name)
+	local s = readAll(bridge .. name)
 	if s then
 		local lines = 0
 		for _ in string.gfind(s, "[^\n]+") do lines = lines + 1 end
@@ -157,3 +222,5 @@ for _, name in ipairs({ "tables.txt", "objects.txt", "error.txt" }) do
 		print("---- " .. name .. ": (missing) ----")
 	end
 end
+print("[mock] failed checks: " .. bad)
+os.exit(bad)

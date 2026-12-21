@@ -98,8 +98,8 @@ A prompt to start a co-player session:
 | `get_game_state` | Clock, speed, pause, free will, family funds, lot type, `lotHealth` (fires, broken objects, dirty plumbing, dirty dishes and spoiled food, puddles, weeds, roaches, bills, clutter, food in fridges, vehicles), every Sim (role, needs, skills, personality, aspiration, 10 hobbies, 18 interests, current interaction, queue) and relationships. |
 | `get_sim_wants` | Live wants, fears, locked wants and the lifetime want of each household Sim, in English and in the game's language. Needs `read_wants.exe` (step 3 of the install). |
 | `get_sim_memories` | The memories of Sims: what happened, with whom, whether it was good or bad, and when — in English and in the game's language. By default live from the running game for the Sims it has loaded (with the moment they were read), and the last save with dates for the others. The live part needs `read_wants.exe` (step 3 of the install). |
-| `list_objects` | Objects of the lot with condition fields; filters by name, room, category, broken or dirty. |
-| `get_object_actions` | Pie-menu interactions of an object or a Sim: the `action_id` to queue and its name, read from the game's files (including custom content). |
+| `list_objects` | Objects of the lot with condition fields; filters by name, room, category, broken or dirty. The list is a snapshot; one older than 15 seconds is asked for again from the game by itself (`refreshed: true`), `refresh: false` reads it as it is. |
+| `get_object_actions` | Pie-menu interactions of an object or a Sim: the `action_id` to queue and its name, read from the game's files and from Downloads, custom content first, as the game does. |
 | `push_interaction` | Queues an interaction for a Sim. Works while the game runs unpaused. |
 | `cancel_interaction` | Cancels a waiting interaction of a Sim's queue. |
 | `cancel_current_interaction` | Stops an endless current interaction (sleeping, reading, swinging). |
@@ -108,7 +108,7 @@ A prompt to start a co-player session:
 | `show_notification` | Shows a text banner in the corner of the game screen. |
 | `run_cheat` | Runs a console command, as typed into the cheat bar. |
 | `teleport_object` | Moves a Sim or an object to a tile. |
-| `bridge_status` | Health of the bridge, loop counters of the controller, commands discarded by safety rules; can hot-reload the Lua scripts. |
+| `bridge_status` | Health of the bridge, loop counters of the controller, the stale-command protection of both sides, the state of the action catalog; can hot-reload the Lua scripts. |
 
 ### Action ids
 
@@ -132,7 +132,7 @@ Ids of objects and Sims change when another lot is loaded; read them again with 
 ## Behaviour and safety
 
 - **Only members of the active household can be directed.** Visitors, unselectable Sims and technical NPCs are refused both by the server and by the controller in the game; they can still be the *target* of an interaction.
-- **No command is ever left for later.** If the game is not reporting (closed, loading) or is paused, nothing is sent. If the game stops answering half-way, the command is taken back. Leftovers of an earlier session are thrown away and listed in `bridge_status`.
+- **No command is ever left for later.** If the game is not reporting (closed, loading) or is paused, nothing is sent. If the game stops answering half-way, the command is taken back. Leftovers of an earlier session are thrown away and listed in `bridge_status`. And every command carries the second it was written: the scripts in the game refuse one that is older than 15 seconds (30 in the game's script thread, which only runs while the game is unpaused), so even a server that is killed outright cannot leave a command for the game to run hours later, on another lot. The clock the scripts have is shown by `bridge_status` (`commandClock`).
 - **`run_cheat` runs any console command.** The server does not judge; the client and its prompt do.
 ## A co-player, not an autopilot
 
@@ -151,19 +151,19 @@ So keep the game at a speed the model can keep up with, and let it read the stat
 ## Limits and known gaps
 
 - The structure offsets of the wants reader fit `Sims2EP9.exe` 1.18.0.189 only. With another version `get_sim_wants` says that the simulator was not found; nothing else is affected.
-- `list_objects` reads a snapshot written when the lot was loaded. `ageSeconds` tells how old it is; ask for `refresh: true` when things changed. An object id that is not in the snapshot makes `get_object_actions` refresh the list once. Things that look alike carry a `kind` (puddle, dish, weeds, phone…) and `get_object_actions` adds `hints` for them: a puddle is mopped up, a dish is cleaned up, and the entries around them are for pets.
+- `list_objects` reads a snapshot the game wrote. A snapshot older than 15 seconds is asked for again by itself; `ageSeconds` tells how old it is and `refreshed` whether that just happened. An object id that is not in a fresh snapshot makes `get_object_actions` ask once more. Things that look alike carry a `kind` (puddle, dish, weeds, phone…) and `get_object_actions` adds `hints` for them: a puddle is mopped up, a dish is cleaned up, and the entries around them are for pets.
 - **A particular Sim cannot be called or invited through the bridge.** The phone's "Call" opens the menu of calls on the player's screen, and the player chooses. Leave phone calls to the player.
 - **Memories: live where the game holds them, the last save elsewhere.** `get_sim_memories` reads the list the running game keeps for every Sim it has loaded (on the lot or visiting): what is happening right now, before any save. A live record has no date, and a Sim who has no memories yet cannot be told from one who is not loaded — for both the tool falls back to the saved neighborhood, which is as of the last save (verified: after one save the whole session — a first kiss, an engagement, a wedding — was there). Live and saved can differ in both directions: after that save the game went on, and a lost fight had been replaced by a won one in the live list. `source: "saved"` or `"live"` asks for one of them.
-- `get_object_actions` looks through the game's packages before Downloads, so a mod that replaces a stock object with the same id is not seen. Objects of the stuff packs and the overrides of the later packs are found too: they live outside `objects.package`, and "Fridge - Romantic" of SP7 is one of them.
-- A few objects are known to the game under an id that no definition has. The server then looks for the definition by the object's name; for one such object on the test lot (a dishwasher) even that found nothing, and the tool says so.
+- `get_object_actions` resolves an object the way the game does: every package is read in load order (the game's own first, then Downloads, where the files of a folder come before its subfolders), and for one GUID the definition read last wins — so a default replacement in Downloads is found, not the stock object it replaces. Object definitions are not only in `objects.package`: the stuff packs keep theirs in `StuffPack\Objects\SPObjects.package`, later packs override single objects in `Overrides\*.package`, and the former Holiday editions live in `Catalog\Bins\H05/H06.bundle.package` of the Base game; all of them are read. A replacement that brings no pie menu of its own gets the menu of the game's package, and the answer says so (`menuSource`).
 - Everything was tried on one installation of the game, with Russian and English game texts. Other game languages were not tried.
+- The age check in the game needs the wall clock of the game's Lua (`os.time`). The scripts look for it when they load and say in `state.txt` which clock they have (`bridge_status` shows it as `commandClock`); without one they run old commands as before, and only the server's own rules remain. Verified in the running game on 2026-12-21: `commandClock.clock` is `os.time`, and a `Ping` written with a stamp ten minutes old was refused in both channels while a fresh one was answered.
 - Changing an object definition in `Downloads` while the game runs can corrupt the file. Close the game first.
 
 ## For developers
 
 - `node tools\bridge.js state | cmd "<command>" | gcmd "<command>"` talks to the game from the command line without an MCP client.
-- `tools\mock\mock-test.cmd` runs the Lua bridge scripts against a pretend game on a real Lua 5.0. The interpreter has to be built once: `tools\lua50\BUILD.txt`.
-- `node test\mcp_smoke.js` and `node test\mcp_hazard_test.js` run the server over real stdio against a copy of the bridge folder, with a pretend game answering. They need `state.txt` and `objects.txt` written once by a running game; usage is at the top of each file.
+- `tools\mock\mock-test.cmd` runs the Lua bridge scripts against a pretend game on a real Lua 5.0 (exit code = number of failed checks, printed line by line). The interpreter has to be built once: `tools\lua50\BUILD.txt`.
+- `node test\mcp_smoke.js` and `node test\mcp_hazard_test.js` run the server over real stdio against a copy of the bridge folder, with a pretend game answering (`test\fakegame.js`, which also plays the game for `tools\bridge.js`). They need `state.txt` and `objects.txt` written once by a running game; usage is at the top of each file.
 - The Lua inside the game is **5.0**: no `...`, no `#t`, no hexadecimal numbers, no `string.match`, and no method calls on strings. A script that does not compile is dropped silently, so check every change with `luac50.exe -p` and the mock test before the game loads it.
 - **Never call `RunTree` from the per-frame callback.** It crashes the game with an access violation. Everything that runs game scripts belongs in the controller object.
 
@@ -183,6 +183,6 @@ MIT — see [LICENSE](LICENSE). Third-party software and sources of knowledge ar
 4. Необязательно, для живых желаний: `tools\build-read-wants.cmd`.
 5. Подключите `mcp\server.js` в клиенте (примеры выше), запустите игру, загрузите семью и вызовите `bridge_status`.
 
-Безопасность: командами управляются только симы активной семьи; при закрытой игре или на паузе ничего не отправляется; команда, на которую игра не ответила, забирается обратно. `run_cheat` выполняет любую команду консоли — это на совести клиента и его промпта.
+Безопасность: командами управляются только симы активной семьи; при закрытой игре или на паузе ничего не отправляется; команда, на которую игра не ответила, забирается обратно, и каждая команда несёт секунду, в которую записана, — старую игра сама не выполнит. `run_cheat` выполняет любую команду консоли — это на совести клиента и его промпта.
 
 Проверено на одной установке игры (версия exe 1.18.0.189) с русскими и английскими текстами. Лицензия MIT.

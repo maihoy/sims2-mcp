@@ -68,15 +68,19 @@ function reporting() { return exists('state.txt') && Date.now() - mtime('state.t
 function sweep() { for (const n of ['command.txt', 'queue.txt']) { if (exists(n) && Date.now() - mtime(n) >= 30000 && (read(n) || '').trim() !== '') write(n, ''); } }
 // after a timeout the command is taken back, so that the game cannot run it later (only if the file still holds it)
 function takeBack(name, text) { try { if ((read(name) || '').trim() === String(text).trim()) write(name, ''); } catch (err) { /* leave it */ } }
+// every command carries the second it was written ("@<seconds>|<command>"): the bridge scripts in the game throw
+// away a command older than their limit (15 s here, 30 s in the game thread), so one left by a session that was
+// killed while it waited can never run later, on another lot
+const stamp = text => '@' + Math.floor(Date.now() / 1000) + '|' + text;
 
 function cmd(text) {
   sweep();
   if (!reporting()) return '(refused, nothing sent: the game is not writing state.txt - is it running on a lot?)';
-  const started = Date.now(), limit = timeout * 1000;
+  const started = Date.now(), limit = timeout * 1000, written = stamp(text);
   try { fs.unlinkSync(file('result.txt')); } catch (err) { /* none yet */ }
-  write('command.txt', text + '\n');
+  write('command.txt', written + '\n');
   while (Date.now() - started < limit) { sleep(250); if (exists('result.txt')) return read('result.txt').trim(); }
-  takeBack('command.txt', text);
+  takeBack('command.txt', written);
   return '(no answer within ' + timeout + ' s; the command was taken back so that the game cannot run it later)';
 }
 
@@ -87,11 +91,11 @@ function gcmd(text, limit) {
   sweep();
   if (!reporting()) return '(refused, nothing sent: the game is not writing state.txt - is it running on a lot?)';
   if (/paused [1-9]/.test(read('state.txt') || '')) return '(refused, nothing sent: the game is paused, and the controller only runs while the game runs)';
-  const started = Date.now(), ms = Math.min(limit || 25, 25) * 1000;
+  const started = Date.now(), ms = Math.min(limit || 25, 25) * 1000, written = stamp(text);
   try { fs.unlinkSync(file('queue_result.txt')); } catch (err) { /* none yet */ }
-  write('queue.txt', text + '\n');
+  write('queue.txt', written + '\n');
   while (Date.now() - started < ms) { sleep(400); if (read('queue_result.txt') !== null && mtime('queue_result.txt') >= started - 1000) return read('queue_result.txt').trim(); }
-  takeBack('queue.txt', text);
+  takeBack('queue.txt', written);
   return '(no answer from the game thread within ' + Math.round(ms / 1000) + ' s; the command was taken back so that the game cannot run it later)';
 }
 
@@ -103,10 +107,12 @@ function reload() {
 }
 
 if (!fs.existsSync(dir)) { console.log('bridge folder not found: ' + dir); process.exit(1); }
+// the game answered, but refused the command (too old, actions switched off, RunTree from the per-frame callback)
+const refused = r => /^result: REFUSED/m.test(r);
 switch (what) {
   case 'state': { const st = parseState(); console.log(st ? JSON.stringify(st, null, 1) : 'state.txt not written yet'); break; }
   case 'raw': console.log(read(a1 || 'state') ?? '(missing: ' + (a1 || 'state') + ')'); break;
-  case 'cmd': { const r = cmd(a1); console.log(r); process.exitCode = r.startsWith('command:') ? 0 : 2; break; }
+  case 'cmd': { const r = cmd(a1); console.log(r); process.exitCode = refused(r) ? 3 : r.startsWith('command:') ? 0 : 2; break; }
   case 'run': {
     const list = fs.readFileSync(a1, 'utf8').split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
     if (!alive(timeout)) { console.log('the game is not writing state.txt - is it running on a lot?'); process.exitCode = 3; break; }
@@ -114,11 +120,12 @@ switch (what) {
       const r = cmd(line);
       console.log(r.replace(/\nEND\s*$/, ''));
       if (!r.startsWith('command:')) { console.log('STOP: no answer to: ' + line); process.exitCode = 3; break; }
+      if (refused(r)) { console.log('STOP: the game refused: ' + line); process.exitCode = 3; break; }
       if (!alive(timeout)) { console.log('STOP: the game stopped responding right after: ' + line); process.exitCode = 3; break; }
     }
     break;
   }
-  case 'gcmd': { const r = gcmd(a1); console.log(r); process.exitCode = /^(command:|result:)/m.test(r) ? 0 : 2; break; }
+  case 'gcmd': { const r = gcmd(a1); console.log(r); process.exitCode = refused(r) ? 3 : /^(command:|result:)/m.test(r) ? 0 : 2; break; }
   case 'grun': {
     const list = fs.readFileSync(a1, 'utf8').split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
     if (!alive(timeout)) { console.log('the game is not writing state.txt - is it running on a lot?'); process.exitCode = 3; break; }
@@ -126,6 +133,7 @@ switch (what) {
       const r = gcmd(line, 25);
       console.log(r.replace(/\nEND\s*$/, ''));
       if (!/^(command:|result:)/m.test(r)) { console.log('STOP: no answer to: ' + line); process.exitCode = 3; break; }
+      if (refused(r)) { console.log('STOP: the game refused: ' + line); process.exitCode = 3; break; }
       if (!alive(timeout)) { console.log('STOP: the game stopped responding right after: ' + line); process.exitCode = 3; break; }
     }
     break;

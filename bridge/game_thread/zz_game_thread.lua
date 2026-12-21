@@ -17,6 +17,15 @@
 -- SetSimulatorGlobal is the game's own Lua function next to GetSimulatorGlobal; its arguments are (index, value)
 -- after the open-source engine reimplementation NeoTS2 (src/sim/lua_objects.cpp). The names are in tables.txt.
 -- The game's Lua is 5.0: no "..." and no hexadecimal numbers.
+--
+-- Every command of the MCP server and of bridge.js starts with the second it was written: "@<seconds>|<command>".
+-- The controller polls only while the game runs unpaused on a lot, so a command can wait in queue.txt for hours
+-- (paused, loading, another lot), and a server that was killed while it waited cannot take it back. On another lot
+-- the same ids mean other objects: a command older than MAX_AGE seconds is thrown away instead of run (the server
+-- waits at most 25 seconds for an answer of this channel). It needs the wall clock of the game's Lua (os.time);
+-- without one the age is not checked.
+
+local MAX_AGE = 30
 
 local marker = GetPrimitiveParameter(1) or 0
 local dir = GetUserDirectory() .. "/llm_bridge"
@@ -77,6 +86,21 @@ if content == "" then
 end
 local line = string.gsub(content, "^%s+", "")
 line = string.gsub(line, "%s+$", "")
+
+-- the stamp: "@<seconds>|<command>"; a command too old is answered with a refusal and never run
+local ss, es, stamp, rest = string.find(line, "^@(%d+)|(.+)$")
+if ss ~= nil then
+	line = rest
+	local okc, now = pcall(function() return os.time() end)
+	if okc and type(now) == "number" then
+		local age = now - tonumber(stamp)
+		if age < 0 or age > MAX_AGE then
+			answer("command: " .. line .. "\nresult: REFUSED: the command is " .. tostring(age) .. " s old (more than " .. MAX_AGE .. " s): it was left behind by a session that is gone, and is not run")
+			SetScriptReturnValue(false)
+			return
+		end
+	end
+end
 
 local sp, ep, pushRest = string.find(line, "^Push|(.+)$")
 if sp ~= nil then

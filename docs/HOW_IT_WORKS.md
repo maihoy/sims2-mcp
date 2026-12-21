@@ -6,13 +6,22 @@ A short technical description for people who want to change something. Everythin
 
 The game embeds **Lua 5.0**. TS2-Extender loads every `*.lua` from `<Documents>\EA Games\The Sims 2 Legacy\Lua\` and adds file functions, a cheat command function and per-frame callbacks. `bridge\zz_runner.lua` uses this to load the scripts from `llm_bridge\scripts\` and to reload them when `reload.txt` is not empty.
 
-**Per frame.** `bridge\scripts\zz_llm_probe.lua` is called on every frame update. Every 0.4 s it reads `llm_bridge\command.txt`; every 3 s it writes `state.txt` (clock, family, Sims, relationships, lot health); when a lot is loaded it writes `objects.txt`. It handles commands that are simple calls: `Note`, `Cheat`, `Motive`, `Cancel`, `Teleport`, `Loc`, `Objects`, `DumpObj`, `Ping`.
+**Per frame.** `bridge\scripts\zz_llm_probe.lua` is called on every frame update. Every 0.4 s it reads `llm_bridge\command.txt`; every 3 s it writes `state.txt` (clock, family, Sims, relationships, lot health, and one `bridge:` line that says which clock the script has); when a lot is loaded, and whenever the `Objects` command comes, it writes `objects.txt`. It handles commands that are simple calls: `Note`, `Cheat`, `Motive`, `Cancel`, `Teleport`, `Loc`, `Objects`, `DumpObj`, `Ping`.
 
 **Game thread.** Running a game script from the frame callback (`RunTree`) crashes the game with an access violation (a null call inside `Sims2EP9.exe`), so anything that touches the simulation goes another way. A small global object, **`Controller - LLM Bridge`**, is created on every lot. Its script loops: it waits about a second of game time, then calls a Lua text through the **LUA primitive**. That Lua (`bridge\game_thread\zz_game_thread.lua`, read anew at every call) reads `llm_bridge\queue.txt` and answers in `queue_result.txt`. To queue an interaction it puts the parameters into temporaries and returns *true*; the script then runs **Push Interaction** itself and reports the result. This way the game's own script does the work at a moment when it is safe.
 
 The Lua text in the package is only a stub that loads the real script from the file, so the logic can be changed while the game runs.
 
 Commands of the game thread: `Push|sim|object|number[|p0|p1|p2|p3]`, `RunTree|name|objectId|p0|p1|p2`, `Cheat`, `Motive`, `SetPData|sim|field|value`, `SetGlob|name|value`, `GetGlob|name`, `Ping`.
+
+### No command for later
+
+The ids in a command mean something only on the lot they were read on. A command that lies in `command.txt` or `queue.txt` with nobody waiting for it would be run by the game at its next opportunity — hours later, on another lot. So there are rules on both sides:
+
+- **The server** (`mcp\bridge_client.js`, and `tools\bridge.js` from the command line) sends nothing while the game does not report (its `state.txt` is older than 15 s) or, for the game thread, while the game is paused. It waits at most 10 s (25 s for the game thread); after that the command is taken back, and so is everything still waiting when the server goes away. A command file older than 30 s that still holds text has nobody waiting: it is thrown away and listed in `bridge_status`.
+- **The scripts in the game.** Every command the server writes starts with the second it was written: `@<seconds>|<command>`. The per-frame script refuses one older than 15 s, the game-thread script one older than 30 s; the answer says how old it was, and the server turns that into an error. That covers the one case the server cannot: its process killed outright while it waits. The scripts need the wall clock of the game's Lua (`os.time`); they look for it when they load, and without it they do not check the age — `state.txt` then says `bridge: clock none`. A command without a stamp is run as before.
+
+The age rule was tried on the real scripts in the mock test (a controlled clock) and in the running game on 2026-12-21: the game's Lua has `os.time`, and a `Ping` with a stamp ten minutes old was refused in both channels while a fresh one was answered.
 
 ## 2. The controller object
 
@@ -40,7 +49,13 @@ The primitive **0x0D** queues an interaction of an object for a Sim exactly as a
 - Operand `[14]` bit `0x01`: **the caller's parameters 0..3 become the arguments of the queued interaction.** Without it the arguments are zero, and many interactions refuse to start: the fridge's "Have a Snack", for one, begins with a check of parameter 0.
 - The Sim is the Stack Object. On refusal the caller's object data `0x34` says why: 1 no priority, 2 the test tree said no, 3 queue full, 4 sub-queue full, 6 not allowed now.
 
-**The interaction number is the string index of the line** in the object's pie-menu table (TTAB) — the index of its English name in the text table (TTAs) — not the position of the line. `get_object_actions` reads both tables from the packages. They are not only in `objects.package` of each pack: the stuff packs keep their objects in `StuffPack\Objects\SPObjects.package`, and the later packs override single objects in `Overrides\*.package`. "Fridge - Romantic" of SP7 is defined only there, so all three places are read, the newest first.
+**The interaction number is the string index of the line** in the object's pie-menu table (TTAB) — the index of its English name in the text table (TTAs) — not the position of the line. `get_object_actions` reads both tables from the packages.
+
+Where a definition lives is decided the way the game does it (`mcp\catalog.js`): every package is read once in load order and the result is kept in an index — the game's own packages first (oldest pack first; inside a pack `Objects`, then `Catalog\Bins`, `StuffPack\Objects` and `Overrides`), then Downloads, where the files of a folder are read before its subfolders, each read the same way. For one GUID the definition read last is the one the game uses: custom content comes before the game's own object with that id, so a default replacement is found. The pie menu is looked up by its key (group, instance) in the same index, so a replacement that brings only a definition gets the menu of the game's package (`menuSource` in the answer). The definitions are not only in `objects.package` of each pack: the stuff packs keep theirs in `StuffPack\Objects\SPObjects.package`, the later packs re-group single objects in `Overrides\*.package` ("Dishwasher - Romantic" is defined by SP7 in one group and once more by EP7–EP9 in another, same GUID), and the former Holiday editions are in `Catalog\Bins\H05.bundle.package` and `H06.bundle.package` of the Base game (206 definitions, found nowhere else).
+
+### The list of objects
+
+`objects.txt` is a snapshot. The server asks the game for a new one whenever the snapshot is older than 15 s before it uses it (`list_objects`, `get_object_actions`, `get_sim_memories`), so that whatever was bought, born or arrived since the last dump is in it; `refresh: false` reads the snapshot as it is. When the game does not report, the old snapshot is given with its age. Seen in the running game on 2026-12-21: a snapshot 148 s old was replaced by one 0.1 s old, and within a few minutes the lot went from 628 to 583 to 597 objects as visitors came and went — which is why a guest was not found by an older session.
 
 ## 4. Simulator globals
 
@@ -89,3 +104,5 @@ From the memory of the running game, through `read_wants.exe --memories`:
 - Numbers printed by the game's Lua use the system's decimal separator (a comma in some languages): replace it before parsing.
 - The 32-bit game process can only be inspected with 32-bit tools or with functions that cross the bitness (as `read_wants.exe` does).
 - Never replace a package in `Downloads` while the game runs.
+- Convert ids with a tool. A decimal object id read from a report was turned into hex by hand on 2026-12-20, wrongly, and a definition that was there all along was searched for under a GUID that exists nowhere. A later pass over every definition of the game and of Downloads found it in a second.
+- A server that has just been started answers its first request only after about a second. A test that writes a command and looks at the files 400 ms later sees nothing; it has to wait for an answer first.

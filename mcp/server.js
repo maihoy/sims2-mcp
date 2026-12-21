@@ -26,11 +26,18 @@ const memories = GAME_ROOT ? new Memories(GAME_ROOT, userFolder) : null;
 // A command left in the folder by an earlier session (the game did not answer it) must not be the first
 // thing the game does when it is started: throw such leftovers away before anything else happens.
 bridge.sweepStaleCommands('server start');
+// Where every object definition of the game and of Downloads was read last is read once, in the background.
+catalog.warmUp();
 
 const SERVER_INFO = {
   name: 'sims2-mcp',
-  version: '0.3.3',
+  version: '0.3.4',
 };
+
+// The list of objects is a snapshot the game wrote when the lot was loaded or when somebody last asked for it.
+// Whatever was bought, born or arrived since then is not in it, so a snapshot older than this is asked for again
+// (one command to the game, a fraction of a second) before it is used.
+const OBJECTS_MAX_AGE_MS = 15000;
 
 const TOOLS = [
   {
@@ -69,11 +76,11 @@ const TOOLS = [
   },
   {
     name: 'list_objects',
-    description: 'List objects on the active lot with condition fields (dirty, broken, repairLevel, foodUnits, leadTile, location) and a "kind" for the things that look alike (puddle, dish, weeds...). The list is a snapshot from the last dump: ageSeconds tells how old it is, refresh=true asks the game for a new one. By default hides internal/off-lot controllers (room=-1) unless include_hidden=true or category/query is provided. Use category=40 for hidden Food Menu object IDs (p0 for Fridge interactions), or broken_only/dirty_only to find items needing repair/cleaning.',
+    description: 'List objects on the active lot with condition fields (dirty, broken, repairLevel, foodUnits, leadTile, location) and a "kind" for the things that look alike (puddle, dish, weeds...). The list is a snapshot the game wrote at some moment: ageSeconds tells how old it is, and a snapshot older than 15 seconds is refreshed from the live game before it is read (refreshed: true), so that things bought, born or arrived since are in it. refresh=true asks for a new one in any case; refresh=false reads the snapshot as it is, without asking the game. By default hides internal/off-lot controllers (room=-1) unless include_hidden=true or category/query is provided. Use category=40 for hidden Food Menu object IDs (p0 for Fridge interactions), or broken_only/dirty_only to find items needing repair/cleaning.',
     inputSchema: {
       type: 'object',
       properties: {
-        refresh: { type: 'boolean', description: 'Ask the live game to re-dump objects.txt before reading (use when objects or visitors were added/removed).' },
+        refresh: { type: 'boolean', description: 'true: ask the live game for a new list before reading. false: read the present snapshot without asking the game. Left out: refresh only when the snapshot is older than 15 seconds.' },
         query: { type: 'string', description: 'Case-insensitive substring filter on object name (e.g. "Fridge", "Toilet", "Chips").' },
         room: { type: 'integer', description: 'Filter by room ID (e.g. 0, 1; -1 = off-lot/hidden controllers).' },
         category: { type: 'integer', description: 'Filter by Sims 2 object category (e.g. 40 = Food Menu items for Fridge submenus, 24 = Fridge, 5 = Toilet).' },
@@ -88,7 +95,7 @@ const TOOLS = [
   },
   {
     name: 'get_object_actions',
-    description: 'Look up pie-menu interactions (action_id + English name) for an object or Sim from Sims 2 TTAB/TTAs tables (including PersonGlobals for Sims and semiGlobal fallback for CC objects). Provide either object_id (from list_objects) or guid (decimal or 0xHEX). An object_id missing from the list triggers one refresh of the list. Comes with "hints" for the things a model tends to misread: a puddle (Mop Up; the rest is for pets), a dish (Clean Up), a phone (Call opens a menu on the player\'s screen).',
+    description: 'Look up pie-menu interactions (action_id + English name) for an object or Sim from Sims 2 TTAB/TTAs tables (including PersonGlobals for Sims and semiGlobal fallback for CC objects). Provide either object_id (from list_objects) or guid (decimal or 0xHEX). The object list is refreshed when it is old, and once more if the object_id is still missing. Custom content counts before the game\'s own packages, as in the game (a default replacement wins; the pie menu may still come from the game\'s package). Comes with "hints" for the things a model tends to misread: a puddle (Mop Up; the rest is for pets), a dish (Clean Up), a phone (Call opens a menu on the player\'s screen).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -224,7 +231,7 @@ const TOOLS = [
   },
   {
     name: 'bridge_status',
-    description: 'Check bridge health, controller object loop counters (attributes 0..2), and optionally hot-reload Lua bridge scripts.',
+    description: 'Check bridge health, controller object loop counters (attributes 0..2), the stale-command protection of both sides (commandClock: the clock the bridge scripts in the game have; staleCommandsDiscarded: leftovers thrown away here), the state of the action catalog, and optionally hot-reload Lua bridge scripts.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -298,6 +305,16 @@ function assertControllableSim(simId) {
   return null;
 }
 
+// The objects of the lot as the game lists them. mode 'auto': a snapshot older than OBJECTS_MAX_AGE_MS is asked
+// for again; 'force': always; 'never': the snapshot as it is. When the game is not reporting, the old snapshot is
+// given as it is (ageSeconds tells how old it is) unless the refresh was asked for explicitly.
+async function objectsNow(mode = 'auto') {
+  if (mode === 'never') return { data: bridge.getObjects(), refreshed: false, refreshError: null };
+  const r = await bridge.refreshObjects(mode === 'force' ? Infinity : OBJECTS_MAX_AGE_MS, 10);
+  if (mode === 'force' && !r.ok) return { error: r.error };
+  return { data: bridge.getObjects(), refreshed: r.ok && !r.skipped, refreshError: r.ok ? null : r.error };
+}
+
 async function handleTool(name, args = {}) {
   switch (name) {
     case 'get_game_state': {
@@ -341,9 +358,9 @@ async function handleTool(name, args = {}) {
         targets = sims.filter(s => s.controllable && s.neighborId).map(s => ({ neighborId: s.neighborId, name: s.name }));
         if (!targets.length) return errText('No controllable Sim is on the lot right now; give a neighbor_id to read the memories of a Sim who is elsewhere.');
       }
-      // the Sims are named in the language the lot shows them in: Russian when the lot shows Russian names
+      // the language the lot shows them in: Russian when the lot shows Russian names
       const lang = targets.some(t => /[^\u0000-\u007F]/.test(t.name || '')) ? 'ru' : 'en';
-      const objects = bridge.getObjects().objects || [];
+      const objects = (await objectsNow()).data.objects || [];
       const source = args.source === undefined ? 'auto' : args.source;
       if (!['auto', 'live', 'saved'].includes(source)) return errText('source must be "auto", "live" or "saved".');
       // the Sims of the lot with their GUID: it tells the neighborhoods apart (neighbor ids alone do not)
@@ -408,11 +425,9 @@ async function handleTool(name, args = {}) {
     }
 
     case 'list_objects': {
-      if (args.refresh) {
-        const r = await bridge.sendCmd('Objects', 10);
-        if (!r.ok) return errText(r.error);
-      }
-      const data = bridge.getObjects();
+      const now = await objectsNow(args.refresh === true ? 'force' : (args.refresh === false ? 'never' : 'auto'));
+      if (now.error) return errText(now.error);
+      const data = now.data;
       if (data.error) return errText(data.error);
 
       const query = args.query ? String(args.query).toLowerCase() : null;
@@ -434,6 +449,8 @@ async function handleTool(name, args = {}) {
 
       return okJson({
         ageSeconds: data.ageSeconds,
+        refreshed: Boolean(now.refreshed),
+        ...(now.refreshError ? { refreshError: now.refreshError } : {}),
         totalOnLot: data.totalCount,
         matched: filtered.length,
         shown: Math.min(filtered.length, limit),
@@ -446,13 +463,16 @@ async function handleTool(name, args = {}) {
       let guidInput = args.guid;
       let lotObj = null, refreshed = false;
       if (typeof args.object_id === 'number') {
-        lotObj = (bridge.getObjects().objects || []).find(o => o.id === args.object_id);
+        // the list is a snapshot: something bought, created or arrived since it was written is not in it yet
+        let now = await objectsNow();
+        lotObj = (now.data.objects || []).find(o => o.id === args.object_id);
+        if (!lotObj && !now.refreshed) {
+          now = await objectsNow('force');
+          refreshed = Boolean(now.refreshed);
+          lotObj = now.data ? (now.data.objects || []).find(o => o.id === args.object_id) : null;
+        }
         if (!lotObj) {
-          // the list is a snapshot from its last dump: something bought or created since then is not in it yet
-          const r = await bridge.sendCmd('Objects', 10);
-          refreshed = r.ok;
-          if (r.ok) lotObj = (bridge.getObjects().objects || []).find(o => o.id === args.object_id);
-          if (!lotObj) return errText(`Object ID ${args.object_id} is not on the lot (the list was ${r.ok ? 'refreshed to be sure' : 'not refreshed: ' + r.error}). Read list_objects again: ids change when things are bought, created or removed.`);
+          return errText(`Object ID ${args.object_id} is not on the lot (the list was ${now.error ? `not refreshed: ${now.error}` : now.refreshed ? 'refreshed from the game to be sure' : `not refreshed: ${now.refreshError || 'the game does not report'}`}). Read list_objects again: ids change when things are bought, created or removed.`);
         }
         guidInput = lotObj.guid;
       }
@@ -464,10 +484,10 @@ async function handleTool(name, args = {}) {
         if (guidInput === undefined || guidInput === null) {
           return errText('Provide either object_id or guid.');
         }
-        info = catalog.lookup(guidInput, true);
+        info = await catalog.lookup(guidInput, true);
         // the game reports ids for a few objects that no definition carries: look the object up by its name
         if (!info.found && lotObj && lotObj.name && !/^\?+$/.test(lotObj.name)) {
-          const byName = catalog.lookupByName(lotObj.name);
+          const byName = await catalog.lookupByName(lotObj.name);
           if (byName) info = { ...byName, note: `Found by its name: the game reports GUID ${lotObj.guidHex} for this object, but no definition has that id (the definition's is ${byName.guidHex}).` };
         }
       }
@@ -610,9 +630,13 @@ async function handleTool(name, args = {}) {
       out.freeWill = st.clock ? st.clock.freeWill : null;
       out.loader = (bridge.readRaw('loader.txt') || '').trim();
       out.threadError = (bridge.readRaw('thread_error.txt') || '').trim() || null;
+      // both sides of the protection against a command left behind: the clock the scripts in the game have
+      // (with one they refuse a command older than their limit themselves) and what was thrown away here
+      out.commandClock = bridge.commandClock();
       out.staleCommandsDiscarded = bridge.discarded;
+      out.actionCatalog = catalog.stats();
 
-      const objs = bridge.getObjects();
+      const objs = (await objectsNow('never')).data;
       const ctrl = (objs.objects || []).find(o => o.name === 'Controller - LLM Bridge');
       if (ctrl && out.gameRunning) {
         out.controllerObjectId = ctrl.id;

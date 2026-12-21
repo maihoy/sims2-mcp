@@ -6,7 +6,9 @@
 --   objects.txt   (each lot load, and on request) all objects of the lot
 --   state.txt     (every 3 seconds) clock, speed, family, Sims, relationships, lot health
 --   last.txt      the command being executed right now (it stays there if the game crashes on it)
---   command.txt   one command per write, read every 0.4 seconds; cleared at once, the answer goes to result.txt
+--   command.txt   one command per write, read every 0.4 seconds; cleared at once, the answer goes to result.txt.
+--                 The MCP server and bridge.js write "@<seconds>|<command>": a command older than MAX_AGE seconds
+--                 was left behind by a session that is gone and is thrown away, not run
 --   error.txt     the latest error, if any
 --
 -- Commands:
@@ -26,6 +28,14 @@
 -- A Sim object (CachedPerson) is only ever made for an id that the game itself listed as a Sim.
 
 local ALLOW_ACTIONS = true	-- actions (notifications, cheats, needs, teleporting) are what the MCP tools use; false makes the bridge read-only
+
+-- Every command of the MCP server and of bridge.js starts with the second it was written: "@<seconds>|<command>".
+-- This callback reads command.txt only while a lot is loaded and the game renders frames; a command can lie in the
+-- file for minutes when the game is loading or frozen, and a server that was killed while it waited cannot take it
+-- back. On another lot the same ids mean other objects, so a command older than MAX_AGE seconds is thrown away
+-- instead of run (the server waits at most 10 seconds for an answer of this channel). It needs the wall clock of
+-- the game's Lua (os.time); without one the age is not checked, and state.txt says so ("bridge: clock none").
+local MAX_AGE = 15
 
 local dir = GetUserDirectory() .. "/llm_bridge"
 local errors = 0
@@ -402,6 +412,32 @@ local function execute(line)
 	return "unknown command"
 end
 
+-- seconds of the wall clock, or nil when the game's Lua has no clock
+local function nowSeconds()
+	local ok, t = pcall(function() return os.time() end)
+	if ok and type(t) == "number" then return t end
+	return nil
+end
+local HAS_CLOCK = nowSeconds() ~= nil
+
+-- "@<seconds>|<command>" -> the command and the second it was written (nil without a stamp: run as before)
+local function splitStamp(line)
+	local s, e, stamp, rest = string.find(line, "^@(%d+)|(.+)$")
+	if s == nil then return line, nil end
+	return rest, tonumber(stamp)
+end
+
+-- the command if it may run, otherwise nil and the text of the refusal
+local function admitCommand(line)
+	local command, written = splitStamp(line)
+	if written == nil then return command, nil end
+	local now = nowSeconds()
+	if now == nil then return command, nil end
+	local age = now - written
+	if age >= 0 and age <= MAX_AGE then return command, nil end
+	return nil, "REFUSED: the command is " .. tostring(age) .. " s old (more than " .. MAX_AGE .. " s): it was left behind by a session that is gone, and is not run"
+end
+
 local function processCommand()
 	local content = ReadFile(dir .. "/command.txt") or ""
 	if content == "" then return end
@@ -409,9 +445,17 @@ local function processCommand()
 	local line = string.gsub(content, "^%s+", "")
 	line = string.gsub(line, "%s+$", "")
 	if line == "" then return end
-	local ok, result = pcall(execute, line)
-	if not ok then result = "error inside the bridge: " .. tostring(result) end
-	out("result.txt", "command: " .. line .. "\nresult: " .. tostring(result) .. "\nEND\n")
+	local command, written = splitStamp(line)
+	local result
+	local admitted, refusal = admitCommand(line)
+	if not admitted then
+		result = refusal
+	else
+		local ok, r = pcall(execute, admitted)
+		if not ok then r = "error inside the bridge: " .. tostring(r) end
+		result = r
+	end
+	out("result.txt", "command: " .. command .. "\nresult: " .. tostring(result) .. "\nEND\n")
 end
 
 local function tick()
@@ -447,6 +491,8 @@ local function tick()
 		for _, hl in ipairs(hlines) do table.insert(S, hl) end
 	end
 	table.insert(S, "sims: " .. table.getn(persons))
+	-- what the bridge can do about stale commands: the clock it has, and how old a command may be
+	table.insert(S, "bridge: clock " .. (HAS_CLOCK and "os.time" or "none") .. "  command max age " .. MAX_AGE .. " s")
 	out("state.txt", table.concat(S, "\n") .. "\nEND\n")
 end
 

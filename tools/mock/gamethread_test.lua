@@ -1,6 +1,6 @@
 -- gamethread_test.lua - runs zz_game_thread.lua (the script the controller object calls inside the game's
 -- thread) on a real Lua 5.0 with pretend game functions. Called by mock-test.cmd.
--- usage: lua50 gamethread_test.lua <workDir> <zz_game_thread.lua>
+-- usage: lua50 gamethread_test.lua <workDir> <zz_game_thread.lua>      exit code = number of failed checks
 
 local work, script = arg[1], arg[2]
 assert(work and script, 'usage: lua50 gamethread_test.lua <workDir> <zz_game_thread.lua>')
@@ -26,11 +26,19 @@ for i = 0, 59 do GLOBALS[i] = 0 end
 GLOBALS[30] = 1
 function GetSimulatorGlobal(i) if i < 0 or i > 59 then error('global out of range', 0) end return GLOBALS[i] or 0 end
 function SetSimulatorGlobal(i, v) if i < 0 or i > 59 then error('global out of range', 0) end GLOBALS[i] = v end
+-- the wall clock as the game's Lua gives it: ours to set
+NOW = 1800000000
+os.time = function() return NOW end
 
 local bridge = work .. '/llm_bridge'
 local function run() local f = assert(loadfile(script)); RET = nil; f(); return RET end
 local function squash(p) return (string.gsub(string.gsub(readAll(p) or '', '%s+', ' '), '%s+$', '')) end	-- Lua 5.0: no "s:gsub(...)", only string.gsub(s, ...)
-local function expect(label, got, want) print(string.format('[game thread] %-44s %s  (got %s, expected %s)', label, tostring(got) == tostring(want) and 'ok  ' or 'FAIL', tostring(got), tostring(want))) end
+local bad = 0
+local function expect(label, got, want)
+	local ok = tostring(got) == tostring(want)
+	if not ok then bad = bad + 1 end
+	print(string.format('[game thread] %-44s %s  (got %s, expected %s)', label, ok and 'ok  ' or 'FAIL', tostring(got), tostring(want)))
+end
 
 writeAll(bridge .. '/queue.txt', '')
 PARAMS = {}; expect('nothing queued -> return value', run(), false)
@@ -117,4 +125,37 @@ expect('guard: unselectable Sim refused', run(), false)
 writeAll(bridge .. '/queue.txt', 'SetPData|353|33|1\n')
 run()
 expect('guard: SetPData on NPC refused', (string.find(squash(bridge .. '/queue_result.txt'), 'SetPData refused', 1, true) ~= nil), true)
+-- commands with a stamp: "@<seconds>|<command>". The controller polls only while the game runs, so a command can
+-- wait for hours; one older than 30 s is refused and never reaches Push.
+local function stamped(c, secondsAgo) return '@' .. (NOW - (secondsAgo or 0)) .. '|' .. c end
+writeAll(bridge .. '/queue.txt', stamped('Ping') .. '\n')
+run()
+expect('stamped Ping -> text', squash(bridge .. '/queue_result.txt'), 'command: Ping result: pong (game thread) END')
+writeAll(bridge .. '/queue.txt', stamped('Ping', 30) .. '\n')
+run()
+expect('a command 30 s old still runs', squash(bridge .. '/queue_result.txt'), 'command: Ping result: pong (game thread) END')
+writeAll(bridge .. '/queue.txt', 'Push|325|352|4\n')
+run()
+TEMPS = {}
+writeAll(bridge .. '/queue.txt', stamped('Push|325|352|4', 31) .. '\n')
+expect('a Push 31 s old -> return value', run(), false)
+expect('a Push 31 s old -> nothing set for the script', (next(TEMPS) == nil), true)
+expect('a Push 31 s old -> text', squash(bridge .. '/queue_result.txt'), 'command: Push|325|352|4 result: REFUSED: the command is 31 s old (more than 30 s): it was left behind by a session that is gone, and is not run END')
+expect('a Push 31 s old -> queue cleared', readAll(bridge .. '/queue.txt'), '')
+CHEATS = {}
+writeAll(bridge .. '/queue.txt', stamped('Cheat|motherlode', 3600) .. '\n')
+run()
+expect('a cheat an hour old is not executed', table.getn(CHEATS), 0)
+writeAll(bridge .. '/queue.txt', '@' .. (NOW + 60) .. '|Ping\n')
+run()
+expect('a command with a stamp in the future is refused', squash(bridge .. '/queue_result.txt'), 'command: Ping result: REFUSED: the command is -60 s old (more than 30 s): it was left behind by a session that is gone, and is not run END')
+-- without any clock in the game's Lua nothing is checked, as before
+local realOs = os
+os = nil
+writeAll(bridge .. '/queue.txt', stamped('Cheat|motherlode', 3600) .. '\n')
+run()
+expect('without a clock an old command runs as before', CHEATS[1], 'motherlode')
+os = realOs
 expect('queue cleared at the end', readAll(bridge .. '/queue.txt'), '')
+print('[game thread] failed checks: ' .. bad)
+os.exit(bad)

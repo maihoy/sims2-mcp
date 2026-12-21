@@ -76,14 +76,16 @@ function findGameRoot(env = process.env) {
 }
 
 // Every package of the game that holds object definitions, oldest first (a later one overrides an earlier one).
-// They are not only objects.package: the stuff packs keep theirs in StuffPack\Objects\SPObjects.package, and
-// later packs override single objects in Overrides\*.package — "Fridge - Romantic" of SP7 is defined only there.
+// They are not only objects.package: the stuff packs keep theirs in StuffPack\Objects\SPObjects.package, later
+// packs override single objects in Overrides\*.package ("Fridge - Romantic" of SP7 is defined only there), and
+// the former Holiday editions live in Catalog\Bins\H05/H06.bundle.package of the Base game (206 definitions,
+// among them the "Holiday - Food - ... - Menu" objects of a fridge).
 function gamePackages(gameRoot) {
   const out = [];
   if (!gameRoot || !fs.existsSync(gameRoot)) return out;
   const rank = name => { const ep = /^EP(\d+)$/i.exec(name), sp = /^SP(\d+)$/i.exec(name); return ep ? 100 + Number(ep[1]) : sp ? 50 + Number(sp[1]) : 0; };
   for (const name of fs.readdirSync(gameRoot).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))) {
-    for (const parts of [['TSData', 'Res', 'Objects'], ['TSData', 'Res', 'StuffPack', 'Objects'], ['TSData', 'Res', 'Overrides']]) {
+    for (const parts of [['TSData', 'Res', 'Objects'], ['TSData', 'Res', 'Catalog', 'Bins'], ['TSData', 'Res', 'StuffPack', 'Objects'], ['TSData', 'Res', 'Overrides']]) {
       const dir = path.join(gameRoot, name, ...parts);
       if (!fs.existsSync(dir)) continue;
       for (const f of fs.readdirSync(dir)) if (/\.package$/i.test(f)) out.push(path.join(dir, f));
@@ -92,4 +94,18 @@ function gamePackages(gameRoot) {
   return out;
 }
 
-module.exports = { userDir, documentsDir, findGameRoot, isGameRoot, gamePackages, USER_SUBFOLDER };
+// The packages of a Downloads folder in the order the game reads them, as the HCDU+ load-order guide describes
+// it: first the files of the folder, then its subfolders one by one (alphabetically), each read the same way.
+// A file that is read later overrides an earlier one that holds the same resource, which is why modders name a
+// compatibility patch "zzz_...". Sorted as NTFS sorts (upper-case first, i.e. "Z" before "a").
+function downloadsLoadOrder(dir, out = []) {
+  if (!dir || !fs.existsSync(dir)) return out;
+  const ntfs = (a, b) => { const ua = a.toUpperCase(), ub = b.toUpperCase(); return ua < ub ? -1 : ua > ub ? 1 : (a < b ? -1 : a > b ? 1 : 0); };
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (err) { return out; }
+  for (const e of entries.filter(x => !x.isDirectory() && /\.package$/i.test(x.name)).map(x => x.name).sort(ntfs)) out.push(path.join(dir, e));
+  for (const e of entries.filter(x => x.isDirectory()).map(x => x.name).sort(ntfs)) downloadsLoadOrder(path.join(dir, e), out);
+  return out;
+}
+
+module.exports = { userDir, documentsDir, findGameRoot, isGameRoot, gamePackages, downloadsLoadOrder, USER_SUBFOLDER };

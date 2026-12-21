@@ -1,12 +1,18 @@
-// Fast lazy-cached lookup of Sims 2 object pie-menu interactions (TTAB/TTAs) by GUID.
-// Uses the existing DBPF and TTAB parsers in ../tools/. Read-only towards game packages.
+// Lookup of Sims 2 object pie-menu interactions (TTAB/TTAs) by GUID, or by the name of the definition.
+// Uses the existing DBPF and TTAB parsers in ../tools/. Read-only towards game packages and Downloads.
+//
+// How the game resolves an object: it reads every package in a fixed order (the game's own packages, oldest pack
+// first, then the Downloads folder) and for one and the same resource (type, group, instance) the one read last
+// wins. A default replacement in Downloads overrides a Maxis object under the same key; it may bring only the
+// definition and leave the pie menu (TTAB/TTAs) to the game's own package. So one index remembers where every
+// object definition, TTAB, TTAs and GLOB was read last, and every answer comes from that.
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
 const { readPackage, getBody, close, hex8 } = require('../tools/dbpf');
 const { parseTTAB } = require('../tools/ttab');
-const { gamePackages } = require('../tools/paths');
+const { gamePackages, downloadsLoadOrder } = require('../tools/paths');
 const T = require('../tools/ts2');
 
 const OBJD = 0x4F424A44;
@@ -40,16 +46,6 @@ function parseGuid(guidInput) {
   return NaN;
 }
 
-function walkPackages(dir, out = []) {
-  if (!dir || !fs.existsSync(dir)) return out;
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    const p = path.join(dir, e.name);
-    if (e.isDirectory()) walkPackages(p, out);
-    else if (/\.package$/i.test(e.name)) out.push(p);
-  }
-  return out;
-}
-
 class ActionCatalog {
   constructor(gameRoot, downloadsDir) {
     this.gameRoot = gameRoot;
@@ -60,12 +56,15 @@ class ActionCatalog {
     this.personCache = null;
     this.gameFiles = null;
     this.downloadFiles = null;
+    this.index = null; // built once per server: where every definition, TTAB, TTAs and GLOB was read last
+    this._indexPromise = null;
+    this._files = null;
   }
 
-  _extractActions(pk, tb, ta) {
-    const parsed = parseTTAB(getBody(pk, tb).data);
+  _extractActions(ttabBody, ttasBody) {
+    const parsed = parseTTAB(ttabBody);
     const english = {};
-    T.readTextList(getBody(pk, ta).data, 64).strings.forEach((s, i) => {
+    T.readTextList(ttasBody, 64).strings.forEach((s, i) => {
       if (s.used === 1) english[i] = s.s;
     });
     const actions = [];
@@ -105,8 +104,8 @@ class ActionCatalog {
           group: hex8(PERSON_GLOBALS_GROUP),
           ttabInstance: `0x${PERSON_GLOBALS_TTAB.toString(16).toUpperCase()}`,
           semiGlobal: 'PersonGlobals',
-          source: path.basename(path.dirname(path.dirname(path.dirname(path.dirname(f))))),
-          actions: this._extractActions(pk, tb, ta),
+          source: this._label(f),
+          actions: this._extractActions(getBody(pk, tb).data, getBody(pk, ta).data),
           hint: 'Social interactions pushed directly onto a target Sim ID (e.g. Talk.../Chat = 139, Entertain.../Joke = 127, Hug.../Friendly = 91, Hug.../Romantic = 56, Greet = 29). Baby/Toddler care directly on baby ID: Change Diaper = 97, Feed Baby = 89, Cuddle Baby = 79, Snuggle = 88, Toss In Air = 460.',
         };
         return this.personCache;
@@ -117,31 +116,21 @@ class ActionCatalog {
     return { found: false, error: 'PersonGlobals TTAB not found in game packages.' };
   }
 
-  lookupSemiGlobal(semiName) {
-    if (!semiName) return null;
-    if (this.semiCache.has(semiName)) return this.semiCache.get(semiName);
-    const sgGroup = ts2GroupHash(semiName);
-    for (const f of this._getGameFiles()) {
+  // The pie menu of a semi-global group (objects of one family share it through their GLOB): in the group the
+  // name hashes to, or else in any group whose GLOB carries the name.
+  _semiInFiles(files, semiName, sgGroup) {
+    for (const f of files) {
       let pk;
       try { pk = readPackage(f); } catch { continue; }
       try {
-        const srcTag = path.basename(path.dirname(path.dirname(path.dirname(path.dirname(f)))));
-        // 1) Check the semi-global's own hashed group first (e.g. JobDataGlobals 0x7F8F4EB6)
+        const srcTag = this._label(f);
         const ownTb = pk.res.find(x => x.type === TTAB && x.group === sgGroup);
         if (ownTb) {
           const ownTa = pk.res.find(x => x.type === TTAS && x.group === sgGroup && x.inst === ownTb.inst);
           if (ownTa) {
-            const res = {
-              group: hex8(sgGroup),
-              ttabInstance: `0x${ownTb.inst.toString(16).toUpperCase()}`,
-              source: srcTag,
-              actions: this._extractActions(pk, ownTb, ownTa),
-            };
-            this.semiCache.set(semiName, res);
-            return res;
+            return { group: hex8(sgGroup), ttabInstance: `0x${ownTb.inst.toString(16).toUpperCase()}`, source: srcTag, actions: this._extractActions(getBody(pk, ownTb).data, getBody(pk, ownTa).data) };
           }
         }
-        // 2) Otherwise scan ALL sibling object groups referencing this GLOB and pick one with TTAB+TTAs
         for (const gl of pk.res) {
           if (gl.type !== GLOB) continue;
           let semi;
@@ -151,14 +140,7 @@ class ActionCatalog {
           if (!tb) continue;
           const ta = pk.res.find(x => x.type === TTAS && x.group === gl.group && x.inst === tb.inst);
           if (!ta) continue;
-          const res = {
-            group: hex8(gl.group),
-            ttabInstance: `0x${tb.inst.toString(16).toUpperCase()}`,
-            source: srcTag,
-            actions: this._extractActions(pk, tb, ta),
-          };
-          this.semiCache.set(semiName, res);
-          return res;
+          return { group: hex8(gl.group), ttabInstance: `0x${tb.inst.toString(16).toUpperCase()}`, source: srcTag, actions: this._extractActions(getBody(pk, tb).data, getBody(pk, ta).data) };
         }
       } catch {
         continue;
@@ -166,91 +148,168 @@ class ActionCatalog {
         close(pk);
       }
     }
-    this.semiCache.set(semiName, null);
     return null;
   }
 
+  lookupSemiGlobal(semiName) {
+    if (!semiName) return null;
+    if (this.semiCache.has(semiName)) return this.semiCache.get(semiName);
+    const res = this._semiInFiles(this._getGameFiles(), semiName, ts2GroupHash(semiName))
+      || this._semiInFiles(this._getDownloadFiles(), semiName, ts2GroupHash(semiName));
+    this.semiCache.set(semiName, res);
+    return res;
+  }
+
+  // newest first, for the searches that do not use the index
   _getGameFiles() {
-    // newest first: a later pack overrides an earlier one, and Overrides\*.package overrides objects.package
     if (!this.gameFiles) this.gameFiles = gamePackages(this.gameRoot).reverse();
     return this.gameFiles;
   }
 
   _getDownloadFiles() {
-    if (!this.downloadFiles) this.downloadFiles = walkPackages(this.downloadsDir);
+    if (!this.downloadFiles) this.downloadFiles = downloadsLoadOrder(this.downloadsDir).reverse();
     return this.downloadFiles;
   }
 
-  _searchInFiles(files, guid, sourceLabelFn, name) {
-    for (const f of files) {
-      let pk;
-      try {
-        pk = readPackage(f);
-      } catch {
-        continue;
-      }
-      try {
-        for (const r of pk.res) {
-          if (r.type !== OBJD) continue;
-          let d;
-          try {
-            d = getBody(pk, r).data;
-          } catch {
-            continue;
-          }
-          if (d.length < 0x70) continue;
-          if (name !== undefined && name !== null ? T.cstr(d, 0, 64).s !== name : (d.readUInt32LE(0x5C) >>> 0) !== guid) continue;
-
-          const objName = T.cstr(d, 0, 64).s;
-          const ttabInst = d.readUInt16LE(0x4E);
-          const tb = pk.res.find(x => x.type === TTAB && x.inst === ttabInst && x.group === r.group);
-          const ta = pk.res.find(x => x.type === TTAS && x.inst === ttabInst && x.group === r.group);
-          const gl = pk.res.find(x => x.type === GLOB && x.group === r.group);
-          let semiGlobal = null;
-          if (gl) {
-            try { semiGlobal = T.decGLOB(getBody(pk, gl).data).semi; } catch { /* ignore */ }
-          }
-
-          const result = {
-            found: true,
-            name: objName,
-            guid: d.readUInt32LE(0x5C) >>> 0,
-            guidHex: hex8(d.readUInt32LE(0x5C) >>> 0),
-            group: hex8(r.group),
-            ttabInstance: `0x${ttabInst.toString(16).toUpperCase()}`,
-            semiGlobal,
-            source: sourceLabelFn(f),
-            actions: [],
-          };
-
-          if (!tb || !ta) {
-            const sg = semiGlobal ? this.lookupSemiGlobal(semiGlobal) : null;
-            if (sg) {
-              result.actions = sg.actions;
-              result.note = `Inherited TTAB ${sg.ttabInstance} from semi-global "${semiGlobal}" (${sg.source}, group ${sg.group}).`;
-            } else {
-              result.note = `Object definition found, but ${!tb ? 'TTAB' : 'TTAs'} 0x${ttabInst.toString(16).toUpperCase()} is missing in group ${hex8(r.group)} (may inherit semi-global interactions).`;
-            }
-            return result;
-          }
-
-          result.actions = this._extractActions(pk, tb, ta);
-
-          if (semiGlobal && /fridge/i.test(semiGlobal)) {
-            result.hint = 'Fridge food interactions (0=Have a Snack, 2=Have Meal, 3=Serve Meal) require p0 = object_id of a hidden Food Menu object (category 40). Use list_objects(category=40) for real meals (e.g. Cereal, Omelette, Pancakes, Chef Salad, Grilled Cheese, Lunch Meat Sandwich, Mac & Cheese, Spaghetti, Salmon).';
-          } else if (semiGlobal && /foodcontainer/i.test(semiGlobal)) {
-            result.hint = 'FoodContainer Dynamic Menu: action_id 0 = Resume Cooking, action_id 1 = Clean Up w/o Dish; both require p0 = object_id of the Food object inside the container (same location).';
-          }
-          return result;
-        }
-      } finally {
-        close(pk);
-      }
+  // "EP9" for a package of the game, "Downloads/<folder>/<file>" for custom content
+  _label(f) {
+    if (this.downloadsDir) {
+      const rel = path.relative(this.downloadsDir, f);
+      if (rel && !path.isAbsolute(rel) && !rel.startsWith('..')) return 'Downloads/' + rel;
     }
-    return null;
+    return path.basename(path.dirname(path.dirname(path.dirname(path.dirname(f)))));
   }
 
-  lookup(guidInput, includeDownloads = true) {
+  // every package in the order the game reads them: its own packages first, Downloads last
+  _allFiles() {
+    if (!this._files) this._files = [...gamePackages(this.gameRoot), ...downloadsLoadOrder(this.downloadsDir)];
+    return this._files;
+  }
+
+  // The index is read once per server, in the background. It takes a few seconds over thousands of packages,
+  // and is built in slices so that the server keeps answering meanwhile; a lookup that comes early waits for it.
+  ensureIndex() {
+    if (this.index) return Promise.resolve(this.index);
+    if (!this._indexPromise) {
+      this._indexPromise = this._buildIndex().catch(err => { this._indexPromise = null; throw err; });
+    }
+    return this._indexPromise;
+  }
+
+  warmUp() {
+    this.ensureIndex().catch(() => { /* the next lookup tries again and reports */ });
+  }
+
+  async _buildIndex() {
+    const started = Date.now();
+    const idx = { byGuid: new Map(), byName: new Map(), byGuidGame: new Map(), byNameGame: new Map(), byKey: new Map(), globByGroup: new Map(), files: 0, unreadable: 0, definitions: 0, ms: 0 };
+    const files = this._allFiles();
+    for (let i = 0; i < files.length; i++) {
+      this._indexFile(idx, files[i]);
+      if (i % 40 === 39) await new Promise(resolve => setImmediate(resolve));
+    }
+    idx.ms = Date.now() - started;
+    this.index = idx;
+    return idx;
+  }
+
+  _indexFile(idx, f) {
+    let pk;
+    try { pk = readPackage(f); } catch { idx.unreadable++; return; }
+    idx.files++;
+    const inDownloads = this._label(f).startsWith('Downloads/');
+    try {
+      for (const r of pk.res) {
+        if (r.type === OBJD) {
+          let d;
+          try { d = getBody(pk, r).data; } catch { continue; }
+          if (d.length < 0x70) continue;
+          const rec = { file: f, group: r.group, inst: r.inst, name: T.cstr(d, 0, 64).s, guid: d.readUInt32LE(0x5C) >>> 0 };
+          idx.definitions++;
+          idx.byGuid.set(rec.guid, rec); // a later file overrides an earlier one with the same GUID
+          idx.byName.set(rec.name, rec);
+          if (!inDownloads) { idx.byGuidGame.set(rec.guid, rec); idx.byNameGame.set(rec.name, rec); }
+        } else if (r.type === TTAB || r.type === TTAS) {
+          idx.byKey.set(`${r.type}:${r.group}:${r.inst}`, { file: f, group: r.group, inst: r.inst });
+        } else if (r.type === GLOB) {
+          idx.globByGroup.set(r.group, { file: f, group: r.group, inst: r.inst });
+        }
+      }
+    } finally {
+      close(pk);
+    }
+  }
+
+  // the body of one resource the index points at, or null when it cannot be read now
+  _body(rec, type) {
+    let pk;
+    try { pk = readPackage(rec.file); } catch { return null; }
+    try {
+      const r = pk.res.find(x => x.type === type && x.group === rec.group && x.inst === rec.inst);
+      if (!r) return null;
+      try { return getBody(pk, r).data; } catch { return null; }
+    } finally {
+      close(pk);
+    }
+  }
+
+  _resultFor(rec, idx) {
+    const d = this._body(rec, OBJD);
+    if (!d || d.length < 0x70) return null;
+    const objName = T.cstr(d, 0, 64).s;
+    const ttabInst = d.readUInt16LE(0x4E);
+    const guid = d.readUInt32LE(0x5C) >>> 0;
+    let semiGlobal = null;
+    const gl = idx.globByGroup.get(rec.group);
+    if (gl) {
+      const body = this._body(gl, GLOB);
+      if (body) { try { semiGlobal = T.decGLOB(body).semi; } catch { /* ignore */ } }
+    }
+    const result = {
+      found: true,
+      name: objName,
+      guid,
+      guidHex: hex8(guid),
+      group: hex8(rec.group),
+      ttabInstance: `0x${ttabInst.toString(16).toUpperCase()}`,
+      semiGlobal,
+      source: this._label(rec.file),
+      actions: [],
+    };
+
+    const tbRec = idx.byKey.get(`${TTAB}:${rec.group}:${ttabInst}`);
+    const taRec = idx.byKey.get(`${TTAS}:${rec.group}:${ttabInst}`);
+    const tb = tbRec ? this._body(tbRec, TTAB) : null;
+    const ta = taRec ? this._body(taRec, TTAS) : null;
+    if (!tb || !ta) {
+      const sg = semiGlobal ? this.lookupSemiGlobal(semiGlobal) : null;
+      if (sg) {
+        result.actions = sg.actions;
+        result.note = `Inherited TTAB ${sg.ttabInstance} from semi-global "${semiGlobal}" (${sg.source}, group ${sg.group}).`;
+      } else {
+        result.note = `Object definition found, but ${!tb ? 'TTAB' : 'TTAs'} 0x${ttabInst.toString(16).toUpperCase()} is missing in group ${hex8(rec.group)} (may inherit semi-global interactions).`;
+      }
+      return result;
+    }
+
+    result.actions = this._extractActions(tb, ta);
+    const foreign = [...new Set([tbRec.file, taRec.file])].filter(f => f !== rec.file);
+    if (foreign.length) {
+      result.menuSource = foreign.map(f => this._label(f)).join(', ');
+      result.note = `The definition comes from ${result.source}, its pie menu (TTAB/TTAs) from ${result.menuSource}: the package brings no menu of its own, as a default replacement often does.`;
+    }
+
+    if (semiGlobal && /fridge/i.test(semiGlobal)) {
+      result.hint = 'Fridge food interactions (0=Have a Snack, 2=Have Meal, 3=Serve Meal) require p0 = object_id of a hidden Food Menu object (category 40). Use list_objects(category=40) for real meals (e.g. Cereal, Omelette, Pancakes, Chef Salad, Grilled Cheese, Lunch Meat Sandwich, Mac & Cheese, Spaghetti, Salmon).';
+    } else if (semiGlobal && /foodcontainer/i.test(semiGlobal)) {
+      result.hint = 'FoodContainer Dynamic Menu: action_id 0 = Resume Cooking, action_id 1 = Clean Up w/o Dish; both require p0 = object_id of the Food object inside the container (same location).';
+    }
+    return result;
+  }
+
+  // The object the game uses for a GUID: custom content before the game's own packages, the file read last
+  // before the others. With includeDownloads = false only the game's own packages count.
+  async lookup(guidInput, includeDownloads = true) {
     const guid = parseGuid(guidInput);
     if (Number.isNaN(guid)) {
       return { found: false, error: `Invalid GUID: ${guidInput}` };
@@ -258,41 +317,40 @@ class ActionCatalog {
     if (this.cache.has(guid)) {
       return this.cache.get(guid);
     }
-
-    let found = this._searchInFiles(
-      this._getGameFiles(),
-      guid,
-      f => path.basename(path.dirname(path.dirname(path.dirname(path.dirname(f)))))
-    );
-
-    if (!found && includeDownloads) {
-      found = this._searchInFiles(
-        this._getDownloadFiles(),
-        guid,
-        f => 'Downloads/' + path.relative(this.downloadsDir, f)
-      );
-    }
-
-    const res = found || {
+    const idx = await this.ensureIndex();
+    const rec = includeDownloads ? idx.byGuid.get(guid) : idx.byGuidGame.get(guid);
+    const res = rec ? this._resultFor(rec, idx) : null;
+    const out = res || {
       found: false,
       guid,
       guidHex: hex8(guid),
-      error: `No OBJD with GUID ${hex8(guid)} found in game packages${includeDownloads ? ' or Downloads' : ''}.`,
+      error: `No OBJD with GUID ${hex8(guid)} found in the game's packages${includeDownloads ? ' or Downloads' : ''}.`,
     };
-    this.cache.set(guid, res);
-    return res;
+    this.cache.set(guid, out);
+    return out;
   }
 
-  // A few objects report an id at run time that no definition carries (a dishwasher of the game, for one).
-  // Their name on the lot is the name of their definition, so they are found by it.
-  lookupByName(name) {
+  // A few objects report an id at run time that no definition carries. Their name on the lot is the name of
+  // their definition, so they are found by it.
+  async lookupByName(name) {
     if (this.nameCache.has(name)) return this.nameCache.get(name);
-    const tag = f => path.basename(path.dirname(path.dirname(path.dirname(path.dirname(f)))));
-    const found = this._searchInFiles(this._getGameFiles(), 0, tag, name)
-      || this._searchInFiles(this._getDownloadFiles(), 0, f => 'Downloads/' + path.relative(this.downloadsDir, f), name)
-      || null;
-    this.nameCache.set(name, found);
-    return found;
+    const idx = await this.ensureIndex();
+    const rec = idx.byName.get(name);
+    const out = rec ? this._resultFor(rec, idx) : null;
+    this.nameCache.set(name, out);
+    return out;
+  }
+
+  // for bridge_status: whether the index is there, and what it holds
+  stats() {
+    const idx = this.index;
+    return {
+      ready: Boolean(idx),
+      packagesRead: idx ? idx.files : null,
+      packagesUnreadable: idx ? idx.unreadable : null,
+      definitions: idx ? idx.definitions : null,
+      builtInMs: idx ? idx.ms : null,
+    };
   }
 }
 

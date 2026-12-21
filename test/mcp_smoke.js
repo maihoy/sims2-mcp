@@ -87,6 +87,7 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   const def = dataOf(await tool('list_objects'));
   check('list_objects default hides room=-1', def.objects.every(o => o.room !== -1), `shown ${def.shown} of ${def.matched} (lot ${def.totalOnLot}), snapshot ${def.ageSeconds}s old`);
   check('list_objects tells the age of its snapshot', typeof def.ageSeconds === 'number');
+  check('list_objects says whether it refreshed (it cannot while the game is away: the snapshot is given as it is)', def.refreshed === false && typeof def.refreshError === 'string', brief({ refreshed: def.refreshed, refreshError: def.refreshError }, 160));
   const puddle = objects.find(o => /^Puddle/.test(o.name));
   if (puddle) { const k = dataOf(await tool('list_objects', { query: 'Puddle' })); check('a puddle is marked kind "puddle"', k.objects.length > 0 && k.objects.every(o => o.kind === 'puddle')); }
 
@@ -102,18 +103,42 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
     frErrors.push(`${f.id} ${f.name}: ${(a && a.error) || 'no answer'}`);
   }
   check('get_object_actions by object_id + query (fridge)', Boolean(fr) && fr.object_id === frFor.id && fr.actions.length > 0 && fr.actions.every(a => /meal|snack/i.test(a.name)), fr ? brief(fr.actions.map(a => `${a.action_id}=${a.name.trim()}`)) : (frErrors.join('; ') || '(no fridge on this lot)'));
-  // object definitions are not only in objects.package: the stuff packs and Overrides hold some of them
+  // object definitions are not only in objects.package: the stuff packs and Overrides hold some of them, and the
+  // former Holiday editions live in Catalog\Bins of the Base game
   if (gameRoot) {
     const listed = gamePackages(gameRoot).map(p => p.toLowerCase());
     const beyond = [];
-    for (const name of fs.readdirSync(gameRoot)) for (const parts of [['TSData', 'Res', 'StuffPack', 'Objects'], ['TSData', 'Res', 'Overrides']]) {
+    for (const name of fs.readdirSync(gameRoot)) for (const parts of [['TSData', 'Res', 'StuffPack', 'Objects'], ['TSData', 'Res', 'Overrides'], ['TSData', 'Res', 'Catalog', 'Bins']]) {
       const d = path.join(gameRoot, name, ...parts);
       if (fs.existsSync(d)) for (const f of fs.readdirSync(d)) if (/\.package$/i.test(f)) beyond.push(path.join(d, f));
     }
-    check('object definitions beyond objects.package are listed too (stuff packs, Overrides)', beyond.length > 0 && beyond.every(p => listed.includes(p.toLowerCase())), `${listed.length} packages listed, ${beyond.length} of them beyond objects.package`);
+    check('object definitions beyond objects.package are listed too (stuff packs, Overrides, Catalog\\Bins)', beyond.length > 0 && beyond.every(p => listed.includes(p.toLowerCase())), `${listed.length} packages listed, ${beyond.length} of them beyond objects.package`);
     const rom = dataOf(await tool('get_object_actions', { guid: '0x74895256' }));
     if (rom && rom.error) check('get_object_actions for a stuff pack object (Fridge - Romantic, SP7) -> unknown only without the pack', !fs.existsSync(path.join(gameRoot, 'SP7', 'TSData', 'Res', 'StuffPack', 'Objects', 'SPObjects.package')), brief(rom));
     else check('get_object_actions for a stuff pack object (Fridge - Romantic, SP7)', Boolean(rom && rom.name) && /Romantic/i.test(rom.name) && (rom.actions || []).length > 0, brief(rom && { name: rom.name, source: rom.source, actions: (rom.actions || []).length }));
+    const dish = dataOf(await tool('get_object_actions', { guid: '0xF489546A' }));
+    check('get_object_actions for an object defined in a stuff pack and re-grouped in Overrides (Dishwasher - Romantic)', Boolean(dish && dish.name) && /Dishwasher - Romantic/.test(dish.name) && (dish.actions || []).length > 0, brief(dish && { name: dish.name, source: dish.source, actions: (dish.actions || []).map(a => `${a.action_id}=${a.name.trim()}`) }, 200));
+    const menu = dataOf(await tool('get_object_actions', { guid: '0xB03F156F' }));
+    check('get_object_actions for an object of Catalog\\Bins (Holiday - Food - Roast - Menu)', Boolean(menu && menu.name) && /Holiday - Food - Roast - Menu/.test(menu.name), brief(menu, 200));
+    // custom content comes before the game's own packages, as in the game: a definition that both hold is the one of Downloads
+    const { ActionCatalog } = require(path.join(mcpDir, 'catalog.js'));
+    const { downloadsLoadOrder } = require(path.join(toolsDir, 'paths.js'));
+    const downloadsDir = path.join(userDir(), 'Downloads');
+    const order = downloadsLoadOrder(downloadsDir);
+    const depth = p => path.relative(downloadsDir, p).split(path.sep).length;
+    const firstFolderFile = order.findIndex(p => depth(p) > 1);
+    check('Downloads is read as the game reads it: the files of the root first, then the folders', firstFolderFile === -1 || order.slice(0, firstFolderFile).every(p => depth(p) === 1), `${order.length} packages, first file in a folder at ${firstFolderFile}`);
+    const own = new ActionCatalog(gameRoot, downloadsDir);
+    const idx = await own.ensureIndex();
+    const inDownloads = p => { const r = path.relative(downloadsDir, p); return Boolean(r) && !r.startsWith('..') && !path.isAbsolute(r); };
+    const both = [...idx.byGuid].filter(([, rec]) => inDownloads(rec.file) && idx.byGuidGame.has(rec.guid));
+    const picked = both.length ? both[0][0] : null;
+    if (picked === null) check('a GUID that the game and Downloads both define -> Downloads wins (skipped: this Downloads folder replaces no Maxis object)', true, 'skipped');
+    else {
+      const rep = dataOf(await tool('get_object_actions', { guid: '0x' + picked.toString(16).toUpperCase().padStart(8, '0') }));
+      check('a GUID that the game and Downloads both define -> Downloads wins', Boolean(rep && rep.name) && String(rep.source).startsWith('Downloads/'), brief(rep && { name: rep.name, guid: rep.guidHex, source: rep.source, menuSource: rep.menuSource, actions: (rep.actions || []).length }, 220) + `  (${both.length} such GUIDs)`);
+    }
+    check('the index read every package of the game and of Downloads', idx.unreadable === 0 && idx.definitions > 10000, brief(own.stats(), 160));
   }
   if (person) {
     const pe = dataOf(await tool('get_object_actions', { object_id: person.id, query: '^Talk|^Hug|^Greet|^Entertain|^Play' }));
@@ -210,6 +235,8 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   check('get_sim_wants with the game away -> clean error', isErr(wants), brief(textOf(wants), 160));
   const guard = await tool('push_interaction', { sim_id: 99999, object_id: 1, action_id: 0 });
   check('push_interaction for a Sim not on the lot is refused BEFORE anything is written', guard.result && guard.result.isError === true && /Refused/.test(textOf(guard)) && !fs.existsSync(path.join(tmp, 'queue.txt')), brief(textOf(guard), 140));
+  const bs = dataOf(await tool('bridge_status'));
+  check('bridge_status tells the clock of the bridge scripts (null while they do not report one) and the state of the action catalog', bs && ('commandClock' in bs) && (bs.commandClock === null || (bs.commandClock.clock && bs.commandClock.maxAgeSeconds > 0)) && bs.actionCatalog && bs.actionCatalog.ready === true && bs.actionCatalog.definitions > 10000, brief({ commandClock: bs.commandClock, actionCatalog: bs.actionCatalog }, 200));
   const badPush = await tool('push_interaction', { sim_id: 1, object_id: 1, action_id: '0' });
   check('push_interaction with a wrong type is refused', isErr(badPush) && /whole number/.test(textOf(badPush)));
   const unknown = await tool('no_such_tool', {});

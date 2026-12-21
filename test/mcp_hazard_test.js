@@ -1,10 +1,13 @@
-// Checks that no command is ever left for the game without anybody waiting for it. Runs the real MCP server
-// (stdio) against a temporary bridge folder with a pretend game. Never touches the real bridge folder.
+// Checks that no command is ever left for the game without anybody waiting for it, on both sides: what the
+// server does (take-back, sweep), and what the bridge scripts in the game do with a stamped command that grew
+// old (the same rule, put into the pretend game). Runs the real MCP server (stdio) against a temporary bridge
+// folder. Never touches the real bridge folder.
 // usage: node mcp_hazard_test.js <mcpDir> <liveBridgeDir> <workDir>
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const { fakeGame } = require('./fakegame');
 
 const [mcpDir, liveBridge, work] = process.argv.slice(2);
 if (!mcpDir || !liveBridge || !work) { console.log('usage: node mcp_hazard_test.js <mcpDir> <liveBridgeDir> <workDir>'); process.exit(1); }
@@ -67,21 +70,11 @@ const stop = () => {
   });
 };
 
-// a pretend game: answers per-frame and game-thread commands the way the Lua scripts do
-let fakeTimer = null;
-function fakeGame(on) {
-  if (fakeTimer) { clearInterval(fakeTimer); fakeTimer = null; }
-  if (!on) return;
-  fakeTimer = setInterval(() => {
-    for (const [cmdFile, resFile, answer] of [['command.txt', 'result.txt', 'pong'], ['queue.txt', 'queue_result.txt', 'pong (game thread)']]) {
-      if (!fs.existsSync(f(cmdFile))) continue;
-      const c = fs.readFileSync(f(cmdFile), 'utf8');
-      if (c.trim() === '') continue;
-      fs.writeFileSync(f(cmdFile), '');
-      fs.writeFileSync(f(resFile), `command: ${c.trim()}\nresult: ${answer}\nEND\n`);
-    }
-  }, 100);
-}
+// a pretend game (test/fakegame.js): answers per-frame and game-thread commands the way the Lua scripts do,
+// including their rule for a stamped command that grew old
+let game = null;
+const gameOn = options => { if (game) game.stop(); game = fakeGame(tmp, options); game.start(); };
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 (async () => {
   // ids from the copied reports: a controllable Sim (SIM), an uncontrollable one (NPC, may be absent), an object (OBJ)
@@ -157,7 +150,7 @@ console.log('=== A. leftovers from an earlier session are thrown away, not sent 
 
   console.log('=== D. the game runs unpaused with a pretend game answering: everything still works ===');
   writeState(false, 0);
-  fakeGame(true);
+  gameOn();
   start();
   t = Date.now();
   const okNote = await tool('show_notification', { text: 'hello' });
@@ -169,7 +162,30 @@ console.log('=== A. leftovers from an earlier session are thrown away, not sent 
   check('set_global -> answered', !isErr(okGlob) && /pong/.test(text(okGlob)), brief(text(okGlob), 100));
   check('push for an uncontrollable Sim is still refused by the guard', isErr(okRef) && /Refused/.test(text(okRef)), brief(text(okRef), 110));
   check('fast', Date.now() - t < 4000, `${Date.now() - t} ms`);
-  fakeGame(false);
+  check('the answers name the command without its stamp', !/@\d+\|/.test(text(okNote) + text(okPush) + text(okGlob)), brief(text(okPush), 120));
+
+  console.log('=== D2. the list of objects: a snapshot a minute old is asked for again by itself ===');
+  age(f('objects.txt'), 60);
+  game.ran.length = 0;
+  const lo = await tool('list_objects', { query: 'zzz-no-such-object' });
+  const loData = JSON.parse(text(lo));
+  check('list_objects -> refreshed from the running game, and young afterwards', !isErr(lo) && loData.refreshed === true && loData.ageSeconds < 5 && game.ran.some(a => a.command === 'Objects'), brief({ refreshed: loData.refreshed, ageSeconds: loData.ageSeconds }, 120));
+  game.ran.length = 0;
+  const lo2 = await tool('list_objects', { query: 'zzz-no-such-object' });
+  const lo2Data = JSON.parse(text(lo2));
+  check('a young snapshot is used as it is: nothing sent', lo2Data.refreshed === false && game.ran.length === 0, brief({ refreshed: lo2Data.refreshed, ageSeconds: lo2Data.ageSeconds }, 120));
+  age(f('objects.txt'), 60);
+  game.ran.length = 0;
+  const lo3 = await tool('list_objects', { refresh: false, query: 'zzz-no-such-object' });
+  const lo3Data = JSON.parse(text(lo3));
+  check('refresh: false -> the old snapshot as it is, nothing sent', !isErr(lo3) && lo3Data.refreshed === false && lo3Data.ageSeconds >= 55 && game.ran.length === 0, brief({ refreshed: lo3Data.refreshed, ageSeconds: lo3Data.ageSeconds }, 120));
+  game.ran.length = 0;
+  const lo4 = await tool('list_objects', { refresh: true, query: 'zzz-no-such-object' });
+  const lo4Data = JSON.parse(text(lo4));
+  check('refresh: true -> asked for in any case', !isErr(lo4) && lo4Data.refreshed === true && game.ran.some(a => a.command === 'Objects'), brief({ refreshed: lo4Data.refreshed, ageSeconds: lo4Data.ageSeconds }, 120));
+  const ga = await tool('get_object_actions', { object_id: Math.max(0, ...(new BridgeClient(tmp).getObjects().objects || []).map(o => o.id)) + 100000 });
+  check('get_object_actions for an id that is not on the lot -> clean error, after one refresh', isErr(ga) && /not on the lot/.test(text(ga)) && /refreshed from the game to be sure/.test(text(ga)), brief(text(ga), 170));
+  game.stop(); game = null;
 
   console.log('=== E. the game stops answering half-way: the command is taken back after the timeout ===');
   writeState(false, 0);
@@ -204,7 +220,45 @@ console.log('=== A. leftovers from an earlier session are thrown away, not sent 
   check('and gone once the server left', empty('command.txt'), JSON.stringify(content('command.txt')));
   check('stdout stayed pure JSON', stderr.trim() === '' || !/Error|throw/.test(stderr), stderr.trim() ? 'stderr: ' + brief(stderr.trim(), 200) : 'stderr empty');
 
+  console.log('=== H. the server is killed outright while two commands wait: nobody can take them back, the game must refuse them ===');
+  writeState(false, 0);
+  start();
+  await tool('get_game_state');	// a server answers its first request only once it has started (about a second)
+  const slowNote = tool('show_notification', { text: 'left behind' });
+  const slowPush = tool('push_interaction', { sim_id: SIM, object_id: OBJ, action_id: 0 });
+  for (let i = 0; i < 40 && (content('command.txt').trim() === '' || content('queue.txt').trim() === ''); i++) await sleep(100);
+  const c1 = content('command.txt'), c2 = content('queue.txt');
+  check('the per-frame command waits in command.txt with its stamp', /^@\d+\|Note\|left behind\s*$/.test(c1), JSON.stringify(c1));
+  check('the game-thread command waits in queue.txt with its stamp', new RegExp(`^@\\d+\\|Push\\|${SIM}\\|${OBJ}\\|0\\s*$`).test(c2), JSON.stringify(c2));
+  const killed = new Promise(resolve => child.on('exit', resolve));
+  stopping = true;
+  child.kill('SIGKILL');	// no handler runs: this is the one case the server cannot cover itself
+  await killed;
+  await sleep(200);
+  check('after the kill both commands are still in the files', content('command.txt') === c1 && content('queue.txt') === c2, `command=${JSON.stringify(content('command.txt'))} queue=${JSON.stringify(content('queue.txt'))}`);
+  // the game reads them ten minutes later, as far as its clock says (the rule itself is checked on the real
+  // scripts by tools\mock\mock-test.cmd; here the same rule stands in for them)
+  gameOn({ clockOffset: 600 });
+  await sleep(500);
+  check('the game takes both out of the files', empty('command.txt') && empty('queue.txt'), `command=${JSON.stringify(content('command.txt'))} queue=${JSON.stringify(content('queue.txt'))}`);
+  check('and refuses both because of their age: nothing is run', game.ran.length === 2 && game.ran.every(a => /REFUSED: the command is 6\d\d s old/.test(a.result)), brief(game.ran, 200));
+  check('the refusals are written where the answers go', /REFUSED: the command is \d+ s old/.test(content('result.txt')) && /REFUSED: the command is \d+ s old/.test(content('queue_result.txt')), brief(content('queue_result.txt'), 160));
+  // a server that meets such a refusal reports it as an error, never as "ok"
+  start();
+  const staleErr = await tool('show_notification', { text: 'too late' });
+  check('a refusal because of age is an error for the tool', isErr(staleErr) && /Refused by the game: the command was 600 s old/.test(text(staleErr)), brief(text(staleErr), 170));
+  const stalePush = await tool('push_interaction', { sim_id: SIM, object_id: OBJ, action_id: 0 });
+  check('... for the game thread too', isErr(stalePush) && /Refused by the game: the command was 600 s old/.test(text(stalePush)), brief(text(stalePush), 170));
+  gameOn({ clockOffset: 0 });
+  const fresh = await tool('show_notification', { text: 'fresh' });
+  check('with the clocks together again the same command goes through', !isErr(fresh) && /pong/.test(text(fresh)), brief(text(fresh), 100));
+  const status2 = JSON.parse(text(await tool('bridge_status')));
+  check('bridge_status has room for the clock of the bridge scripts (null while the game does not report it)', status2.commandClock === null || (status2.commandClock.clock && status2.commandClock.maxAgeSeconds > 0), brief(status2.commandClock, 100));
+  check('... and for the state of the action catalog', status2.actionCatalog && typeof status2.actionCatalog.ready === 'boolean', brief(status2.actionCatalog, 120));
+  await stop();
+  if (game) { game.stop(); game = null; }
+
   console.log(bad ? `(${bad} FAILED)` : '(all passed)');
   process.exitCode = bad ? 1 : 0;
-  if (fakeTimer) clearInterval(fakeTimer);
-})().catch(err => { console.log('TEST CRASHED: ' + (err && err.stack || err)); try { child.kill(); } catch (e) { /* ignore */ } process.exitCode = 2; });
+  if (game) game.stop();
+})().catch(err => { console.log('TEST CRASHED: ' + (err && err.stack || err)); try { child.kill(); } catch (e) { /* ignore */ } if (game) game.stop(); process.exitCode = 2; });

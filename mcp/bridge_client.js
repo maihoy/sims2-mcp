@@ -34,6 +34,51 @@ const LIVE_WINDOW_MS = 15000;
 // No command is waited for longer than 25 seconds, so a command file at least this old has nobody waiting.
 const STALE_COMMAND_MS = 30000;
 
+// Every command is written as "@<seconds>|<command>": the bridge scripts in the game throw away a command older
+// than their limit (15 s in the per-frame callback, 30 s in the game thread, which only polls while the game runs
+// unpaused). So a command whose server was killed while it waited for the answer can never run hours later,
+// possibly on another lot where the same ids mean other objects. A command without a stamp (written by hand, or
+// by an older tool) is run as before.
+function stampCommand(text) {
+  return `@${Math.floor(Date.now() / 1000)}|${text}`;
+}
+
+// the text of a command file -> the command and the moment it was written (null without a stamp)
+function unstampCommand(text) {
+  const s = String(text === undefined || text === null ? '' : text).trim();
+  const m = /^@(\d+)\|([\s\S]*)$/.exec(s);
+  return m ? { writtenAt: new Date(Number(m[1]) * 1000), text: m[2] } : { writtenAt: null, text: s };
+}
+
+// The answer of a bridge script ("command: ...\nresult: ...") -> what the tools get. A refusal is an error, never
+// an "ok" with a text that merely says REFUSED.
+function interpretAnswer(clean) {
+  const refusedMatch = /refused \(primitive result (\d+)\)/.exec(clean);
+  if (refusedMatch) {
+    const code = refusedMatch[1];
+    return {
+      ok: false,
+      refused: true,
+      primitiveResult: Number(code),
+      reason: PUSH_REFUSAL_REASONS[code] || `unknown primitive result ${code}`,
+      raw: clean,
+    };
+  }
+  const staleMatch = /^result: REFUSED: the command is (-?\d+) s old/m.exec(clean);
+  if (staleMatch) {
+    return {
+      ok: false,
+      refused: true,
+      stale: true,
+      error: `Refused by the game: the command was ${staleMatch[1]} s old when the game read it (older than the bridge's limit), so it was not run. Nothing is left in the folder.`,
+      raw: clean,
+    };
+  }
+  const bridgeRefusal = /^result: (REFUSED: .*)$/m.exec(clean);
+  if (bridgeRefusal) return { ok: false, refused: true, error: `Refused by the bridge in the game: ${bridgeRefusal[1]}`, raw: clean };
+  return { ok: true, raw: clean };
+}
+
 function parseNum(s) {
   if (s === undefined || s === null || s === '?' || s === 'nil') return null;
   const n = Number(String(s).replace(',', '.'));
@@ -380,67 +425,67 @@ class BridgeClient {
     return { ageSeconds, totalCount: objects.length, objects };
   }
 
+  // One command to one channel: written with its stamp, waited for, and taken back if nobody answers. Runs
+  // inside the channel's lock, so that two commands never share a file.
+  async _sendLocked(cmdFile, resFile, text, timeoutSec, pollMs, describeTimeout) {
+    const written = stampCommand(text);
+    const started = Date.now();
+    const limit = timeoutSec * 1000;
+    try { fs.unlinkSync(this._file(resFile)); } catch { /* ignore */ }
+    this._write(cmdFile, written + '\n');
+    this._pending.set(cmdFile, written);
+    while (Date.now() - started < limit) {
+      await sleep(pollMs);
+      const res = this._read(resFile);
+      if (res !== null && res.includes('END') && this._mtime(resFile) >= started - 1000) {
+        this._pending.delete(cmdFile);
+        return interpretAnswer(res.replace(/\r?\nEND\s*$/, '').trim());
+      }
+    }
+    this._discard(cmdFile, written);
+    this._pending.delete(cmdFile);
+    return { ok: false, discarded: true, error: describeTimeout() };
+  }
+
   sendCmd(text, timeoutSec = 10) {
-    return this._serialize('_cmdLock', async () => {
+    return this._serialize('_cmdLock', () => {
       this.sweepStaleCommands('before a per-frame command');
       if (!this.isLive()) return this._notReporting('per-frame command');
-      const started = Date.now();
-      const limit = timeoutSec * 1000;
-      try { fs.unlinkSync(this._file('result.txt')); } catch { /* ignore */ }
-      this._write('command.txt', text + '\n');
-      this._pending.set('command.txt', text);
-      while (Date.now() - started < limit) {
-        await sleep(150);
-        const res = this._read('result.txt');
-        if (res !== null && res.includes('END')) {
-          this._pending.delete('command.txt');
-          return { ok: true, raw: res.replace(/\r?\nEND\s*$/, '').trim() };
-        }
-      }
-      this._discard('command.txt', text);
-      this._pending.delete('command.txt');
-      return { ok: false, discarded: true, error: `No answer to per-frame command "${text}" within ${timeoutSec}s. The command was taken back, so the game cannot run it later (did the game close or start loading?)` };
+      return this._sendLocked('command.txt', 'result.txt', text, timeoutSec, 150, () =>
+        `No answer to per-frame command "${text}" within ${timeoutSec}s. The command was taken back, so the game cannot run it later (did the game close or start loading?)`);
     });
   }
 
   sendGameThreadCmd(text, timeoutSec = 25) {
-    return this._serialize('_gcmdLock', async () => {
+    return this._serialize('_gcmdLock', () => {
       this.sweepStaleCommands('before a game-thread command');
       const notReady = this._gameThreadReady();
       if (notReady) return notReady;
-      const started = Date.now();
-      const limit = timeoutSec * 1000;
-      try { fs.unlinkSync(this._file('queue_result.txt')); } catch { /* ignore */ }
-      this._write('queue.txt', text + '\n');
-      this._pending.set('queue.txt', text);
-      while (Date.now() - started < limit) {
-        await sleep(200);
-        const res = this._read('queue_result.txt');
-        if (res !== null && res.includes('END') && this._mtime('queue_result.txt') >= started - 1000) {
-          this._pending.delete('queue.txt');
-          const clean = res.replace(/\r?\nEND\s*$/, '').trim();
-          const refusedMatch = /refused \(primitive result (\d+)\)/.exec(clean);
-          if (refusedMatch) {
-            const code = refusedMatch[1];
-            return {
-              ok: false,
-              refused: true,
-              primitiveResult: Number(code),
-              reason: PUSH_REFUSAL_REASONS[code] || `unknown primitive result ${code}`,
-              raw: clean,
-            };
-          }
-          return { ok: true, raw: clean };
-        }
-      }
-      this._discard('queue.txt', text);
-      this._pending.delete('queue.txt');
-      return {
-        ok: false,
-        discarded: true,
-        error: `No answer from game-thread controller within ${timeoutSec}s. The command was taken back, so the game cannot run it later (the controller only ticks while the game is unpaused on a lot).`,
-      };
+      return this._sendLocked('queue.txt', 'queue_result.txt', text, timeoutSec, 200, () =>
+        `No answer from game-thread controller within ${timeoutSec}s. The command was taken back, so the game cannot run it later (the controller only ticks while the game is unpaused on a lot).`);
     });
+  }
+
+  // Ask the game for a new objects.txt, unless the present one is younger than maxAgeMs (Infinity: always). Calls
+  // that come in together share one refresh: each following one finds the file young enough and sends nothing.
+  refreshObjects(maxAgeMs, timeoutSec = 10) {
+    return this._serialize('_cmdLock', () => {
+      if (maxAgeMs !== Infinity && this._ageMs('objects.txt') < maxAgeMs) return { ok: true, skipped: true };
+      if (!this.isLive()) return this._notReporting('object list refresh');
+      return this._sendLocked('command.txt', 'result.txt', 'Objects', timeoutSec, 150, () =>
+        `No answer to "Objects" within ${timeoutSec}s. The command was taken back, so the game cannot run it later (did the game close or start loading?)`);
+    });
+  }
+
+  objectsAgeMs() {
+    return this._ageMs('objects.txt');
+  }
+
+  // What the bridge scripts say about their clock in state.txt ("bridge: clock os.time  command max age 15 s"):
+  // with a clock they throw away a command older than their limit themselves; "none" with an older script.
+  commandClock() {
+    const m = /^bridge: clock (\S+)\s+command max age (\d+) s/m.exec(this._read('state.txt') || '');
+    return m ? { clock: m[1], maxAgeSeconds: Number(m[2]) } : null;
   }
 
   async reloadScripts(timeoutSec = 10) {
@@ -471,9 +516,10 @@ class BridgeClient {
         if (!this._exists(name) || this._ageMs(name) < STALE_COMMAND_MS) continue;
         const left = this._read(name);
         if (left === null || left.trim() === '') continue;
+        const { writtenAt, text } = unstampCommand(left);
         const ageSeconds = Math.round(this._ageMs(name) / 100) / 10;
         this._write(name, '');
-        this.discarded.push({ file: name, text: left.trim().slice(0, 120), ageSeconds, reason });
+        this.discarded.push({ file: name, text: text.slice(0, 120), writtenAt: writtenAt ? writtenAt.toISOString() : null, ageSeconds, reason });
         if (this.discarded.length > 10) this.discarded.shift();
       } catch (err) { /* nothing else to do about it */ }
     }
@@ -527,4 +573,4 @@ class BridgeClient {
   }
 }
 
-module.exports = { BridgeClient, MOTIVE_MAP };
+module.exports = { BridgeClient, MOTIVE_MAP, stampCommand, unstampCommand };
