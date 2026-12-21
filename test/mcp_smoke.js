@@ -117,10 +117,77 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   const tUnknown = Date.now();
   const gone = await tool('get_object_actions', { object_id: unknownId });
   check('an object id that is not on the lot -> clean error at once when the game does not report', isErr(gone) && /not on the lot/.test(textOf(gone)) && Date.now() - tUnknown < 3000, brief(textOf(gone), 170));
-  const mem = await tool('get_sim_memories', { neighbor_id: (st.sims.find(s => s.neighborId) || {}).neighborId });
-  const m = dataOf(mem);
-  if (isErr(mem)) check('get_sim_memories -> a clean answer when the Sim is not in a saved neighborhood', /no saved neighborhood|not found/i.test(textOf(mem)), brief(textOf(mem), 170));
-  else check('get_sim_memories -> saved memories of the Sim', m.sims && Array.isArray(m.sims) && Array.isArray(m.sims[0].memories) && typeof m.asOf === 'string', brief(m.sims && m.sims[0] && { name: m.sims[0].name, count: m.sims[0].count, first: m.sims[0].memories[0] }, 260));
+  // memories. The saved answer always carries dates and says "saved"; the live answer exists only where the
+  // real game runs on this machine (it has no dates and says "live"); the formatter itself is checked on
+  // records made from saved ones, which needs no running game.
+  const nid0 = (st.sims.find(s => s.neighborId) || {}).neighborId;
+  const memSaved = await tool('get_sim_memories', { neighbor_id: nid0, source: 'saved' });
+  const ms = dataOf(memSaved);
+  if (isErr(memSaved)) check('get_sim_memories saved -> a clean answer when the Sim is in no saved neighborhood', /no saved neighborhood|no Sim with|not found|no longer holds/i.test(textOf(memSaved)), brief(textOf(memSaved), 170));
+  else check('get_sim_memories saved -> the saved memories, each with its source and date', ms.sims && ms.sims[0].source === 'saved' && Array.isArray(ms.sims[0].memories) && typeof ms.asOf === 'string' && ms.live.available === false && ms.sims[0].memories.every(x => x.date === undefined || /^\d{4}-\d{2}-\d{2}$/.test(x.date)), brief(ms.sims && ms.sims[0] && { name: ms.sims[0].name, count: ms.sims[0].count, first: ms.sims[0].memories[0] }, 260));
+  const memLive = await tool('get_sim_memories', { neighbor_id: nid0, source: 'live' });
+  const ml = dataOf(memLive);
+  if (isErr(memLive)) check('get_sim_memories live -> a clean answer when the game does not run or holds no list', /read_wants|not running|no memory list|Not live/i.test(textOf(memLive)), brief(textOf(memLive), 170));
+  else check('get_sim_memories live -> read from the running game, without dates', ml.live.available === true && ml.sims.every(s => s.error || (s.source === 'live' && s.memories.every(x => x.date === undefined))), brief(ml.sims && ml.sims[0] && { name: ml.sims[0].name, source: ml.sims[0].source, count: ml.sims[0].count, first: ml.sims[0].memories && ml.sims[0].memories[0] }, 260));
+  const memAuto = await tool('get_sim_memories', {});
+  const ma = dataOf(memAuto);
+  check('get_sim_memories by default names the source of every Sim', !isErr(memAuto) && Array.isArray(ma.sims) && ma.sims.length > 0 && ma.sims.every(s => s.error || s.source === 'live' || s.source === 'saved') && /live|saved/.test(ma.source) && ma.sims.every(s => s.source !== 'saved' || typeof s.asOf === 'string'), brief(ma.source, 120));
+  const memBad = await tool('get_sim_memories', { source: 'nowhere' });
+  check('get_sim_memories with a wrong source -> clean error', isErr(memBad) && /source/.test(textOf(memBad)));
+
+  // the formatter of live records, on records made from the saved ones
+  const toolsDir = path.join(mcpDir, '..', 'tools');
+  const { Memories } = require(path.join(toolsDir, 'memories.js'));
+  const { findGameRoot, userDir } = require(path.join(toolsDir, 'paths.js'));
+  const { readPackage, close } = require(path.join(toolsDir, 'dbpf.js'));
+  const gameRoot = findGameRoot();
+  if (!gameRoot) check('memories formatter -> the game is installed (skipped: game root not found)', true, 'skipped');
+  else {
+    const user = userDir();
+    const firstIds = [];		// one neighbor id per saved neighborhood, read without opening the memories
+    const hoods = path.join(user, 'Neighborhoods');
+    if (fs.existsSync(hoods)) for (const name of fs.readdirSync(hoods)) {
+      const file = path.join(hoods, name, `${name}_Neighborhood.package`);
+      if (!fs.existsSync(file)) continue;
+      let pk; try { pk = readPackage(file); } catch (err) { continue; }
+      let inst; try { inst = (pk.res.find(r => r.type === 0xAACE2EFB) || {}).inst; } finally { close(pk); }
+      if (inst !== undefined) firstIds.push(inst);
+    }
+    let found = null;
+    for (const inst of firstIds) {		// a fresh reader per neighborhood: an open one would rightly refuse another id
+      const mo = new Memories(gameRoot, user);
+      let hood; try { hood = mo.open(inst, undefined, 'en'); } catch (err) { continue; }
+      const byOwner = new Map();
+      for (const it of hood.items) {
+        const own = it.fields.length >= 13 ? it.fields[12] : hood.byGuid.get(it.ownerGuid);
+        if (own === undefined) continue;
+        if (!byOwner.has(own)) byOwner.set(own, []);
+        byOwner.get(own).push(it);
+      }
+      const hit = [...byOwner].find(([, its]) => its.length >= 3);
+      if (hit) { found = { mo, hood, nid: hit[0], items: hit[1] }; break; }
+    }
+    if (!found) check('memories formatter -> a saved Sim with memories (skipped: none saved yet)', true, 'skipped');
+    else {
+      const { mo, hood, nid, items } = found;
+      const guid = hood.byNid.get(nid);
+      const saved = mo.ofSim(nid, guid, 'en', false);
+      const usable = items.filter(it => it.fields[4] === nid || hood.byGuid.has(hood.byNid.get(it.fields[4])));
+      const key = (type, sub) => type + '|' + (sub ? sub.neighborId : '');
+      const savedKeys = new Set(saved.memories.map(m => key(m.type, m.subject)));
+      const recs = usable.map(it => [it.type.guid, hood.byNid.get(it.fields[4]), it.fields[0], 1, 2, 3, 4]);
+      recs.push([usable[0].type.guid, 0x6DD33865, 0, 0, 0, 0, 0]);		// an internal record: not shown, counted
+      const live = mo.ofSimLive(nid, guid, 'en', false, [{ records: [[0xDEADBEEF, guid, 147, 0, 0, 0, 0]] }, { records: recs }], []);
+      check('live records made from saved ones give the same memories, without dates, internal ones hidden',
+        Boolean(live) && live.source === 'live' && live.count === usable.length && live.internal === 1 && live.memories.every(m => m.date === null && savedKeys.has(key(m.type, m.subject))) && live.memories.some(m => m.negative) === usable.some(it => it.fields[0] & 4) && live.sim.guid === saved.sim.guid,
+        brief(live && { name: live.sim.first + ' ' + live.sim.last, count: live.count, internal: live.internal, first: live.memories[0] }, 260));
+      check('a live list is refused when its records are of unknown memory types', mo.ofSimLive(nid, guid, 'en', false, [{ records: [[0xDEADBEEF, guid, 0, 0, 0, 0, 0]] }], []) === null);
+      check('no live list -> null (the caller falls back to the save)', mo.ofSimLive(nid, guid, 'en', false, [], []) === null && mo.ofSimLive(nid, guid, 'en', false, undefined, []) === null);
+      const unknownSubject = mo.ofSimLive(nid, guid, 'en', false, [{ records: [[usable[0].type.guid, 0x12345678, 0, 0, 0, 0, 0]] }], []);
+      check('a subject nobody knows is named "unknown (0x...)" instead of crashing', Boolean(unknownSubject) && unknownSubject.count === 1 && (!unknownSubject.memories[0].subject || /unknown \(0x12345678\)/.test(unknownSubject.memories[0].subject.name)));
+      check('a Sim\'s last name is never a sentence of the biography', [...hood.sims.values()].every(s => s.last.length < 40 || !/[.!?] /.test(s.last)), [...hood.sims.values()].filter(s => s.last.length >= 40 && /[.!?] /.test(s.last)).length + ' suspicious');
+    }
+  }
   const wants = await tool('get_sim_wants', {});
   check('get_sim_wants with the game away -> clean error', isErr(wants), brief(textOf(wants), 160));
   const guard = await tool('push_interaction', { sim_id: 99999, object_id: 1, action_id: 0 });

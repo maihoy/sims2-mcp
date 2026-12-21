@@ -50,7 +50,7 @@ Details, file formats and the reasons behind every rule: [docs/HOW_IT_WORKS.md](
    - It never writes into Downloads while the game is running.
 
    The game is looked up in the usual install locations. If it is elsewhere, set `SIMS2_GAME_ROOT` to its folder (the one that holds `Base`, `EP1`…`EP9`).
-3. Optional, for live wants and fears: run `tools\build-read-wants.cmd` (needs only the C# compiler that ships with Windows). Without it everything works except `get_sim_wants`.
+3. Optional, for live wants and fears and for live memories: run `tools\build-read-wants.cmd` (needs only the C# compiler that ships with Windows). Without it everything works except `get_sim_wants`, and `get_sim_memories` reads the saved neighborhood only. Run it again after updating the repository.
 4. Register the server with your MCP client. All paths may be absolute:
 
    **Claude Desktop, Cursor** (`claude_desktop_config.json`):
@@ -97,7 +97,7 @@ A prompt to start a co-player session:
 |---|---|
 | `get_game_state` | Clock, speed, pause, free will, family funds, lot type, `lotHealth` (fires, broken objects, dirty plumbing, dirty dishes and spoiled food, puddles, weeds, roaches, bills, clutter, food in fridges, vehicles), every Sim (role, needs, skills, personality, aspiration, 10 hobbies, 18 interests, current interaction, queue) and relationships. |
 | `get_sim_wants` | Live wants, fears, locked wants and the lifetime want of each household Sim, in English and in the game's language. Needs `read_wants.exe` (step 3 of the install). |
-| `get_sim_memories` | The memories of Sims, read from the saved neighborhood: what happened, with whom, whether it was good or bad, at what age — in English and in the game's language. As of the last save. |
+| `get_sim_memories` | The memories of Sims: what happened, with whom, whether it was good or bad, and when — in English and in the game's language. By default live from the running game for the Sims it has loaded (with the moment they were read), and the last save with dates for the others. The live part needs `read_wants.exe` (step 3 of the install). |
 | `list_objects` | Objects of the lot with condition fields; filters by name, room, category, broken or dirty. |
 | `get_object_actions` | Pie-menu interactions of an object or a Sim: the `action_id` to queue and its name, read from the game's files (including custom content). |
 | `push_interaction` | Queues an interaction for a Sim. Works while the game runs unpaused. |
@@ -153,7 +153,7 @@ So keep the game at a speed the model can keep up with, and let it read the stat
 - The structure offsets of the wants reader fit `Sims2EP9.exe` 1.18.0.189 only. With another version `get_sim_wants` says that the simulator was not found; nothing else is affected.
 - `list_objects` reads a snapshot written when the lot was loaded. `ageSeconds` tells how old it is; ask for `refresh: true` when things changed. An object id that is not in the snapshot makes `get_object_actions` refresh the list once. Things that look alike carry a `kind` (puddle, dish, weeds, phone…) and `get_object_actions` adds `hints` for them: a puddle is mopped up, a dish is cleaned up, and the entries around them are for pets.
 - **A particular Sim cannot be called or invited through the bridge.** The phone's "Call" opens the menu of calls on the player's screen, and the player chooses. Leave phone calls to the player.
-- **Memories arrive with a delay.** `get_sim_memories` reads the saved neighborhood. In play it was seen that the events of the session that is being played (a first kiss, an engagement) were not in that file even after saving: they get there later. What a Sim remembers from before is complete.
+- **Memories: live where the game holds them, the last save elsewhere.** `get_sim_memories` reads the list the running game keeps for every Sim it has loaded (on the lot or visiting): what is happening right now, before any save. A live record has no date, and a Sim who has no memories yet cannot be told from one who is not loaded — for both the tool falls back to the saved neighborhood, which is as of the last save (verified: after one save the whole session — a first kiss, an engagement, a wedding — was there). Live and saved can differ in both directions: after that save the game went on, and a lost fight had been replaced by a won one in the live list. `source: "saved"` or `"live"` asks for one of them.
 - `get_object_actions` looks through the game's packages before Downloads, so a mod that replaces a stock object with the same id is not seen.
 - A few objects are known to the game under an id that no definition has. The server then looks for the definition by the object's name; for one such object on the test lot (a dishwasher) even that found nothing, and the tool says so.
 - Everything was tried on one installation of the game, with Russian and English game texts. Other game languages were not tried.

@@ -9,7 +9,7 @@ const readline = require('readline');
 const path = require('path');
 const { BridgeClient, MOTIVE_MAP } = require('./bridge_client');
 const { ActionCatalog } = require('./catalog');
-const { WantsCatalog, readLiveWants } = require('./wants');
+const { WantsCatalog, readLiveWants, readLiveMemories } = require('./wants');
 const { Memories } = require('../tools/memories');
 
 const { findGameRoot, userDir } = require('../tools/paths');
@@ -29,7 +29,7 @@ bridge.sweepStaleCommands('server start');
 
 const SERVER_INFO = {
   name: 'sims2-mcp',
-  version: '0.3.2',
+  version: '0.3.3',
 };
 
 const TOOLS = [
@@ -56,12 +56,13 @@ const TOOLS = [
   },
   {
     name: 'get_sim_memories',
-    description: 'Read the memories of Sims from the saved neighborhood: what happened to them, with whom, whether it was good or bad, and at what age. They are as of the last save (the file is written when the game saves), not live. By default every controllable Sim of the lot; optionally sim_id or neighbor_id.',
+    description: 'Read the memories of Sims: what happened to them, with whom, whether it was good or bad, and when. By default every controllable Sim of the lot; optionally sim_id or neighbor_id. source "auto" (default) reads the running game\'s memory for the Sims it has loaded (on the lot or visiting) and gives each answer a "live" source and the moment it was read - live records carry no date; for a Sim who is not loaded it falls back to the saved neighborhood (source "saved": as of the last save, with dates). source "live" or "saved" asks for one of them only. Live needs read_wants.exe and a running game.',
     inputSchema: {
       type: 'object',
       properties: {
         sim_id: { type: 'integer', description: 'Optional Sim object ID on the lot (from get_game_state).' },
         neighbor_id: { type: 'integer', description: 'Optional Sim neighbor ID (also works for Sims who are not on the lot).' },
+        source: { type: 'string', enum: ['auto', 'live', 'saved'], description: 'Optional. "auto": live from the running game where the Sim is loaded, the last save otherwise (default). "live": only the running game. "saved": only the saved neighborhood.' },
       },
       additionalProperties: false,
     },
@@ -343,22 +344,67 @@ async function handleTool(name, args = {}) {
       // the Sims are named in the language the lot shows them in: Russian when the lot shows Russian names
       const lang = targets.some(t => /[^\u0000-\u007F]/.test(t.name || '')) ? 'ru' : 'en';
       const objects = bridge.getObjects().objects || [];
+      const source = args.source === undefined ? 'auto' : args.source;
+      if (!['auto', 'live', 'saved'].includes(source)) return errText('source must be "auto", "live" or "saved".');
+      // the Sims of the lot with their GUID: it tells the neighborhoods apart (neighbor ids alone do not)
+      // and names Sims who are not in any saved neighborhood yet
+      const lotGuid = s => (objects.find(o => o.id === s.id && o.isPerson) || {}).guid;
+      const lotPairs = sims.filter(s => s.neighborId && lotGuid(s)).map(s => ({ neighborId: s.neighborId, guid: lotGuid(s), name: s.name }));
+      if (source !== 'live') { try { memories.openCurrent(lotPairs, lang); } catch (err) { /* no Sim of the lot is in a saved neighborhood */ } }
+      // one look into the running game's memory for every wanted Sim at once
+      const liveLists = {};
+      let live = { available: false, reason: 'not asked for' };
+      if (source !== 'saved') {
+        const r = readLiveMemories(targets.map(t => t.neighborId));
+        if (r.ok) {
+          live = { available: true, pid: r.pid, at: new Date() };
+          for (const s of r.sims || []) liveLists[s.neighborId] = s.lists || [];
+        } else live = { available: false, reason: r.error };
+      }
       const out = [];
-      let read = null, failure = null;
+      let read = null, failure = null, savedAt = null, neighborhood = null;
       for (const t of targets) {
         const lotSim = sims.find(s => s.neighborId === t.neighborId);
-        const lotObject = lotSim ? objects.find(o => o.id === lotSim.id && o.isPerson) : null;
+        const guid = lotSim ? lotGuid(lotSim) : undefined;
         try {
-          const r = memories.ofSim(t.neighborId, lotObject ? lotObject.guid : undefined, lang, Boolean(lotSim && lotSim.gender === 'female'));
+          let r = null, from;
+          if (source !== 'saved') r = memories.ofSimLive(t.neighborId, guid, lang, Boolean(lotSim && lotSim.gender === 'female'), liveLists[t.neighborId], lotPairs);
+          if (r) from = 'live';
+          else {
+            if (source === 'live') throw new Error(live.available ? 'The game holds no memory list with records for this Sim now (only a Sim who is on the lot or visiting is loaded).' : live.reason);
+            try {
+              r = memories.ofSim(t.neighborId, guid, lang, Boolean(lotSim && lotSim.gender === 'female'));
+            } catch (err) {
+              if (source === 'saved') throw err;
+              throw new Error(live.available
+                ? `The game holds no memory list with records for this Sim now (a Sim without memories yet looks the same as a Sim who is not on the lot or visiting), and no saved neighborhood knows the Sim either: ${err.message}`
+                : `Not live (${live.reason}) and not in a saved neighborhood either: ${err.message}`);
+            }
+            from = 'saved';
+          }
           read = r;
-          out.push({ neighborId: r.sim.neighborId, name: `${r.sim.first} ${r.sim.last}`.trim(), count: r.count, memories: r.memories.map(m => ({ type: m.type, name: m.name, nameEn: m.nameEn, negative: m.negative, ageDays: m.ageDays, ...(m.subject ? { subject: m.subject } : {}), text: m.text })) });
+          if (r.savedAt) savedAt = r.savedAt;
+          if (r.neighborhood) neighborhood = r.neighborhood;
+          out.push({
+            neighborId: r.sim.neighborId,
+            name: `${r.sim.first} ${r.sim.last}`.trim() || t.name || '',
+            source: from,
+            asOf: from === 'live' ? live.at : r.savedAt,
+            count: r.count,
+            ...(from === 'live' ? { internal: r.internal, note: 'Read from the running game a moment ago. Live records carry no date.' } : (source === 'auto' ? { note: 'Not in the game\'s memory now (only a Sim who is on the lot or visiting is loaded): this is the last save.' } : {})),
+            memories: r.memories.map(m => ({ type: m.type, name: m.name, nameEn: m.nameEn, negative: m.negative, ...(m.date ? { date: m.date } : {}), ...(m.subject ? { subject: m.subject } : {}), text: m.text })),
+          });
         } catch (err) {
           failure = failure || err.message;
-          out.push({ neighborId: t.neighborId, error: err.message });
+          out.push({ neighborId: t.neighborId, name: t.name || '', error: err.message });
         }
       }
       if (!read) return errText(failure || 'The memories could not be read.');
-      return okJson({ source: 'the saved neighborhood file: as of the last save, not live', asOf: read.savedAt, neighborhood: read.neighborhood, language: lang === 'ru' ? 'Russian texts where the game has them, English otherwise' : 'English', sims: out });
+      const sources = [...new Set(out.filter(s => !s.error).map(s => s.source))];
+      const anyLive = sources.includes('live');
+      const sourceText = sources.length === 2 ? 'mixed: live from the running game for the Sims it has loaded, the saved neighborhood for the others'
+        : (anyLive ? 'live: read from the running game a moment ago' : 'the saved neighborhood file: as of the last save, not live');
+      return okJson({ source: sourceText, asOf: anyLive ? live.at : savedAt, savedAt, neighborhood, language: lang === 'ru' ? 'Russian texts where the game has them, English otherwise' : 'English', live, sims: out });
     }
 
     case 'list_objects': {

@@ -1,11 +1,12 @@
-// Read-only live Wants & Fears memory reader for The Sims 2 Legacy Collection (Sims2EP9.exe).
+// Read-only live memory reader for The Sims 2 Legacy Collection (Sims2EP9.exe).
 // Uses PROCESS_VM_READ | PROCESS_QUERY_INFORMATION only — never writes to or injects into the game.
+//   read_wants.exe <nid1,nid2,...>          Wants & Fears:
 // Locates the cTSWantSimulator singleton via its 3 ASLR-independent vtable RVAs (0x00F79D98, 0x00F79E9C, 0x00F79EB0)
 // and walks its internal std::map trees:
 //   +0x30: std::map<uint16 neighborId, std::vector<cTSWant*>> active wants
 //   +0x38: std::map<uint16 neighborId, std::vector<cTSWant*>> active fears
 //   +0x40: std::map<uint16 neighborId, cTSWant*>              lifetime want
-// Usage: read_wants.exe <nid1,nid2,...>
+//   read_wants.exe --memories <nid1,nid2,...>   Memories: see ReadMemories below.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -26,21 +27,21 @@ public static class ReadWants {
     const long RVA_SIM_VT3 = 0x00F79EB0L;
 
     [StructLayout(LayoutKind.Sequential)]
-    struct MBI {
+    internal struct MBI {
         public IntPtr BaseAddress, AllocationBase;
         public uint AllocationProtect;
         public IntPtr RegionSize;
         public uint State, Protect, Type;
     }
 
-    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint a, bool inh, int pid);
-    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-    [DllImport("kernel32.dll")] static extern IntPtr VirtualQueryEx(IntPtr h, IntPtr addr, out MBI mbi, uint len);
-    [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, byte[] buf, int size, out IntPtr read);
+    [DllImport("kernel32.dll")] internal static extern IntPtr OpenProcess(uint a, bool inh, int pid);
+    [DllImport("kernel32.dll")] internal static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] internal static extern IntPtr VirtualQueryEx(IntPtr h, IntPtr addr, out MBI mbi, uint len);
+    [DllImport("kernel32.dll")] internal static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, byte[] buf, int size, out IntPtr read);
     [DllImport("psapi.dll", SetLastError = true)] static extern bool EnumProcessModulesEx(IntPtr h, [Out] IntPtr[] mods, uint cb, out uint needed, uint flags);
     [DllImport("psapi.dll", CharSet = CharSet.Unicode)] static extern uint GetModuleBaseName(IntPtr h, IntPtr mod, StringBuilder sb, uint n);
 
-    static bool ReadBytes(IntPtr h, uint addr, byte[] buf) {
+    internal static bool ReadBytes(IntPtr h, uint addr, byte[] buf) {
         if (addr < 0x10000) return false;
         IntPtr rd;
         return ReadProcessMemory(h, (IntPtr)addr, buf, buf.Length, out rd) && (int)rd == buf.Length;
@@ -165,6 +166,20 @@ public static class ReadWants {
             Console.WriteLine("{\"ok\":false,\"error\":\"Sims2EP9.exe is not running\"}");
             return 1;
         }
+        if (args.Length > 0 && args[0] == "--memories") {
+            var wanted = new List<uint>();
+            if (args.Length > 1) foreach (var tok in args[1].Split(',')) { uint v; if (uint.TryParse(tok.Trim(), out v) && v > 0 && v <= 0xFFFF) wanted.Add(v); }
+            if (wanted.Count == 0) {
+                Console.WriteLine("{\"ok\":false,\"error\":\"Provide comma-separated neighborIds\"}");
+                return 1;
+            }
+            IntPtr hm = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, procs[0].Id);
+            if (hm == IntPtr.Zero) {
+                Console.WriteLine("{\"ok\":false,\"error\":\"OpenProcess failed: " + Marshal.GetLastWin32Error() + "\"}");
+                return 1;
+            }
+            try { return ReadMemories.Run(hm, procs[0].Id, wanted); } finally { CloseHandle(hm); }
+        }
         var nids = new List<ushort>();
         if (args.Length > 0 && !string.IsNullOrWhiteSpace(args[0])) {
             foreach (var tok in args[0].Split(',')) {
@@ -227,5 +242,101 @@ public static class ReadWants {
         } finally {
             CloseHandle(h);
         }
+    }
+}
+
+// Live memories. The game keeps the description of every Sim it has loaded (on the lot or visiting), and at
+// +0x228 after the Sim's neighbor id in that description lies a std::vector<Memory> { first, last, end } of
+// 28-byte records
+//     [u32 type GUID][u32 subject GUID][u32 flags: 4 = a bad memory][4 x i32 values]
+// with no date. The subject is the Sim the memory is about (the owner when there is none); 0x6DD33865 marks an
+// internal record ("has had a first kiss" and the like) that the game neither shows nor saves.
+// Verified 2026-12-21: among tens of thousands of places that hold the id of a Sim on the lot, exactly one is
+// followed by such a vector of memory types; a Sim who is not loaded has none. The caller knows the memory
+// types and picks the list; this reader only reports every list that has the shape.
+public static class ReadMemories {
+    const int OFFSET = 0x228, REC = 28, MAX_RECORDS = 5000, MAX_CAPACITY = 20000;
+    const uint MEM_COMMIT = 0x1000;
+
+    static bool Heap(uint v) { return v >= 0x10000 && v < 0x7FF00000 && (v & 3) == 0; }
+
+    static string Hex8(uint v) { return "0x" + v.ToString("X8"); }
+
+    // The records of the vector at addr: null when it is not a list of 28-byte records (empty = true for an empty one).
+    static List<uint[]> ListAt(IntPtr h, uint addr, out bool empty) {
+        empty = false;
+        byte[] v = new byte[12];
+        if (!ReadWants.ReadBytes(h, (uint)(addr + OFFSET), v)) return null;
+        uint first = BitConverter.ToUInt32(v, 0), last = BitConverter.ToUInt32(v, 4), end = BitConverter.ToUInt32(v, 8);
+        if (!Heap(first) || last < first || end < last || (last - first) % REC != 0 || (last - first) / REC > MAX_RECORDS || (end - first) / REC > MAX_CAPACITY) return null;
+        if (last == first) { empty = true; return null; }
+        byte[] data = new byte[last - first];
+        if (!ReadWants.ReadBytes(h, first, data)) return null;
+        var recs = new List<uint[]>(data.Length / REC);
+        for (int i = 0; i + REC <= data.Length; i += REC) {
+            if (BitConverter.ToUInt32(data, i + 8) >= 0x100) return null;	// not a small flags word: not a memory record
+            var r = new uint[7];
+            for (int k = 0; k < 7; k++) r[k] = BitConverter.ToUInt32(data, i + 4 * k);
+            recs.Add(r);
+        }
+        return recs;
+    }
+
+    public static int Run(IntPtr h, int pid, List<uint> nids) {
+        var wanted = new HashSet<uint>(nids);
+        var lists = new Dictionary<uint, List<string>>();	// neighbor id -> the lists found behind it, as JSON
+        var empties = new Dictionary<uint, int>();		// neighbor id -> empty vectors seen (not proof of anything)
+        long addr = 0x10000;
+        uint mbiSize = (uint)Marshal.SizeOf(typeof(ReadWants.MBI));
+        while (addr < 0x7FF00000L) {
+            ReadWants.MBI mbi;
+            if (ReadWants.VirtualQueryEx(h, (IntPtr)addr, out mbi, mbiSize) == IntPtr.Zero) break;
+            long size = (long)mbi.RegionSize, baseAddr = (long)mbi.BaseAddress;
+            if (mbi.State == MEM_COMMIT && size > 0 && size <= 256L * 1024 * 1024 && (mbi.Protect & 0x100) == 0 && mbi.Protect != 0x01 && mbi.Protect != 0x00) {
+                var buf = new byte[size];
+                IntPtr rd;
+                if (ReadWants.ReadProcessMemory(h, mbi.BaseAddress, buf, (int)size, out rd) && (int)rd > 16) {
+                    int n = (int)rd;
+                    for (int i = 0; i + 4 <= n; i += 4) {
+                        uint v = BitConverter.ToUInt32(buf, i);
+                        if (!wanted.Contains(v)) continue;
+                        bool empty;
+                        List<uint[]> recs = ListAt(h, (uint)(baseAddr + i), out empty);
+                        if (recs == null) {
+                            if (empty) { int c; empties.TryGetValue(v, out c); empties[v] = c + 1; }
+                            continue;
+                        }
+                        var one = new StringBuilder(recs.Count * 60);
+                        one.Append("{\"address\":\"").Append(Hex8((uint)(baseAddr + i))).Append("\",\"records\":[");
+                        for (int k = 0; k < recs.Count; k++) {
+                            if (k > 0) one.Append(',');
+                            one.Append('[');
+                            for (int j = 0; j < 7; j++) { if (j > 0) one.Append(','); one.Append(recs[k][j]); }
+                            one.Append(']');
+                        }
+                        one.Append("]}");
+                        List<string> got;
+                        if (!lists.TryGetValue(v, out got)) { got = new List<string>(); lists[v] = got; }
+                        got.Add(one.ToString());
+                    }
+                }
+            }
+            addr = baseAddr + Math.Max(size, 4096);
+        }
+        var sb = new StringBuilder(4096);
+        sb.Append("{\"ok\":true,\"pid\":").Append(pid).Append(",\"sims\":[");
+        bool firstSim = true;
+        foreach (uint nid in nids) {
+            if (!firstSim) sb.Append(',');
+            firstSim = false;
+            sb.Append("{\"neighborId\":").Append(nid).Append(",\"lists\":[");
+            List<string> got2;
+            if (lists.TryGetValue(nid, out got2)) for (int k = 0; k < got2.Count; k++) { if (k > 0) sb.Append(','); sb.Append(got2[k]); }
+            int e;
+            sb.Append("],\"emptyCandidates\":").Append(empties.TryGetValue(nid, out e) ? e : 0).Append('}');
+        }
+        sb.Append("]}");
+        Console.WriteLine(sb.ToString());
+        return 0;
     }
 }

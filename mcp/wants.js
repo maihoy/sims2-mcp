@@ -373,15 +373,15 @@ function readSwafFromPackage(pkgPath, neighborIds, catalog) {
   return out;
 }
 
-function readLiveWants(neighborIds, catalog, simNames = {}) {
+// Runs the read-only reader with the given arguments and returns its JSON, or { ok: false, error }.
+function runReader(args, timeout = 8000) {
   const exePath = path.join(__dirname, '..', 'tools', 'read_wants.exe');
   if (!fs.existsSync(exePath)) {
     return { ok: false, error: `read_wants.exe not found at ${exePath}. Build it once: tools\\build-read-wants.cmd (needs only the C# compiler that ships with Windows).` };
   }
-  const arg = Array.isArray(neighborIds) && neighborIds.length > 0 ? neighborIds.join(',') : '';
   let stdout;
   try {
-    stdout = execFileSync(exePath, arg ? [arg] : [], { encoding: 'utf8', timeout: 8000 });
+    stdout = execFileSync(exePath, args, { encoding: 'utf8', timeout });
   } catch (err) {
     // The reader answers with a JSON line and a non-zero exit code when the game is not running or the
     // simulator cannot be found; that line says why and is worth more than the bare "command failed".
@@ -400,6 +400,20 @@ function readLiveWants(neighborIds, catalog, simNames = {}) {
   } catch (err) {
     return { ok: false, error: `Invalid JSON from read_wants.exe: ${err.message}` };
   }
+  return parsed;
+}
+
+// The live memory lists of Sims: one pass over the game's memory for all of them at once.
+// { ok: true, sims: [{ neighborId, lists: [{ address, records: [[type GUID, subject GUID, flags, v1..v4], ...] }], emptyCandidates }] }
+function readLiveMemories(neighborIds) {
+  const ids = (Array.isArray(neighborIds) ? neighborIds : [neighborIds]).map(Number).filter(n => Number.isInteger(n) && n > 0 && n <= 0xFFFF);
+  if (!ids.length) return { ok: false, error: 'No valid neighbor id to look for.' };
+  return runReader(['--memories', ids.join(',')], 30000);
+}
+
+function readLiveWants(neighborIds, catalog, simNames = {}) {
+  const arg = Array.isArray(neighborIds) && neighborIds.length > 0 ? neighborIds.join(',') : '';
+  const parsed = arg ? runReader([arg]) : runReader([]);
   if (!parsed.ok) return parsed;
 
   const bySim = {};
@@ -450,4 +464,4 @@ function readLiveWants(neighborIds, catalog, simNames = {}) {
   };
 }
 
-module.exports = { WantsCatalog, readSwafFromPackage, parseSwafEntry, readLiveWants };
+module.exports = { WantsCatalog, readSwafFromPackage, parseSwafEntry, readLiveWants, readLiveMemories, runReader };

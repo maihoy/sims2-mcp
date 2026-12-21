@@ -34,8 +34,9 @@ the original interpreter from the official sources for testing; the sources are 
 - Story Progression by LazyDuchess: a mod that uses the same mechanisms (a global controller object and the
   LUA primitive) and showed that they work. It is not needed by this project.
 
-## Live Wants reader
+## Live memory reader
 
 `tools\read_wants.cs` reads the memory of a running `Sims2EP9.exe` with read-only rights
-(`PROCESS_VM_READ | PROCESS_QUERY_INFORMATION`). The structure offsets in it are specific to the
-executable version 1.18.0.189 of The Sims 2 Legacy Collection.
+(`PROCESS_VM_READ | PROCESS_QUERY_INFORMATION`): the live wants and fears, and with `--memories` the live
+memory lists of Sims. The structure offsets in it are specific to the executable version 1.18.0.189 of
+The Sims 2 Legacy Collection.

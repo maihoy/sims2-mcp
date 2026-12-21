@@ -1,6 +1,7 @@
 @echo off
 rem Builds read_wants.exe - the reader that looks up the live Wants and Fears in the memory of a running
-rem Sims2EP9.exe (read-only) - with the C# compiler that ships with Windows (.NET Framework 4).
+rem Sims2EP9.exe, and with --memories the live memory lists of Sims (read-only) - with the C# compiler
+rem that ships with Windows (.NET Framework 4).
 rem Output: read_wants.exe next to this file.
 setlocal
 set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe

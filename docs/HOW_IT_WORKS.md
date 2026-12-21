@@ -56,19 +56,31 @@ Read from object data in the per-frame script, after the game's own tests: broke
 
 ## 7. Live wants
 
-`tools\read_wants.cs` opens the running `Sims2EP9.exe` with `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` only. It finds the wants simulator object by three table pointers whose offsets do not move with ASLR (`0x00F79D98`, `0x00F79E9C`, `0x00F79EB0` in version 1.18.0.189) and walks its maps of wants, fears and lifetime wants. The texts come from `TSData\Res\Text\Wants.package`.
+`tools\read_wants.cs` opens the running `Sims2EP9.exe` with `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` only. It finds the wants simulator object by three table pointers whose offsets do not move with ASLR (`0x00F79D98`, `0x00F79E9C`, `0x00F79EB0` in version 1.18.0.189) and walks its maps of wants, fears and lifetime wants. The texts come from `TSData\Res\Text\Wants.package`. With `--memories` the same program reads the live memory lists of Sims (next section); both are tied to version 1.18.0.189.
 
 ## 8. Memories of a Sim
 
-`tools\memories.js` reads them from the saved neighborhood, `Neighborhoods\<Nxxx>\<Nxxx>_Neighborhood.package`:
+`tools\memories.js` reads them two ways.
+
+From the saved neighborhood, `Neighborhoods\<Nxxx>\<Nxxx>_Neighborhood.package`:
 
 - All memories are a flat list in the record NGBH (`0x4E474248`). One item is `[u32 type GUID][u32 3][u32 0][u32 n][n x u16 fields]`.
 - The type GUID is the GUID of an invisible object of the game named `Memory - …` (372 of them). Its catalog strings, CTSS `0x7D0` for a male owner and `0x7D1` for a female one, hold the name and the flavor text of the memory in every language of the game, with `$Subject` standing for the other Sim (language 1 is English, 13 is Russian).
-- The fields (16-bit each): `[0]` 4 marks a bad memory; `[3]` the owner's age in days; `[4]` the neighbor id of the subject, the owner when there is none; `[5..6]` the owner's GUID; `[7..11]` values such as relationship scores; `[12]`, only in the newer items with 13 fields, the owner's neighbor id. Items with 12 fields are older: their owner is known by the GUID alone.
-- A Sim's record `0xAACE2EFB` (instance = neighbor id) holds the Sim's GUID at offset 476. The character package in `Characters\` with that GUID holds the first and last name in its CTSS `0x7D0`, in language 1 and, where the Sim was named in another language, in that language's entry.
-- In the running game the memories of the Sims on the lot are in a list of 28-byte records `[type GUID][owner GUID][flags][three values]` — without the subject — and the events of the session being played are not written to the file on saving. That is why the tool reads the file and says that it is as of the last save.
+- The fields (16-bit each): `[0]` 4 marks a bad memory; `[1..3]` the date, year, month and day (0 0 0 in old items) — in one neighborhood all 1214 dated items have the year 1997, months 6 and 7, days 1 to 30, and a Sim's list of June 29 goes on with July 1; `[4]` the neighbor id of the subject where the phrase of the memory names one (`$Subject`) — in old items of memories without a subject it holds an unrelated number; `[5..6]` the owner's GUID; `[7..11]` values such as relationship scores; `[12]`, only in the newer items with 13 fields, the owner's neighbor id. Items with 12 fields are older: their owner is known by the GUID alone.
+- A Sim's record `0xAACE2EFB` (instance = neighbor id) holds the Sim's GUID at offset 476. The character package in `Characters\` with that GUID holds in its CTSS `0x7D0`, for each language, three strings: first name, biography, last name.
+- Neighbor ids are not unique: two neighborhoods can both have a Sim number 392. The tool opens the neighborhood of the lot through the GUID of one of its Sims and stays in it; by id alone it would pick the wrong one.
+- The game rewrites the package while it saves. The reader compares the file before and after reading it and reads again when it changed.
+- What happens on the lot is written into this record when the player saves the game. Verified on 2026-12-21: after one save the memories of the whole session (a first kiss, an engagement, a wedding) were in the file, where before it there had been none of them. The files the game writes on its own while the player goes on playing (when visitors leave, for example) do not add them.
 
-## 8. Rules learned the hard way
+From the memory of the running game, through `read_wants.exe --memories`:
+
+- The game keeps the description of every Sim it has loaded (on the lot or visiting). At `+0x228` after the Sim's neighbor id in that description lies a `std::vector` (first, last, end) of 28-byte records `[u32 type GUID][u32 subject GUID][u32 flags: 4 = a bad memory][4 x i32 values]`.
+- Verified on 2026-12-21 on a lot: among 46,625 places in memory that hold the number 392, exactly one is followed by such a vector of known memory types (29 records), and exactly one for 358 (21 records). Sims who were not on the lot had none.
+- The subject is the Sim the memory is about, the owner when there is none, and the GUID of an object for a few (a career, a recipe). `0x6DD33865` marks internal records ("has had a first kiss" and the like) that the game neither shows nor saves: the tool hides them and gives their number as `internal`.
+- A live record has no date. The first of the four values changes while the game runs (it followed the relationship between two Sims from 10 to 75); the tool does not interpret them.
+- Live and saved are not one list: after the save the game went on, the live list had 11 records more, and a lost fight had been replaced by a won one.
+
+## 9. Rules learned the hard way
 
 - **Never run game scripts from the per-frame callback.** Two crashes, same null call.
 - The game's Lua is **5.0**: no `...`, no `#t`, no hexadecimal numbers, no `string.match`, no method calls on strings. A script that does not compile is dropped without a word.
