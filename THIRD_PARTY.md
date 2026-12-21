@@ -23,6 +23,16 @@ An open-source reimplementation of the engine. Its sources were read to confirm 
 the meaning of script primitives (object definitions, the interaction table TTAB, Push Interaction, the
 LUA primitive, simulator globals). No code was copied.
 
+**SimPE** by Peter L Jones, Quaxi and contributors — https://github.com/frankwilco/SimPE (the `pjse` core:
+https://github.com/FranklinDM/PJSE)
+An editor for the game's files. Its sources were read to learn how the game reads the pie-menu table: what the
+32 flag bits of a line mean (above all which Sims may use an interaction), that three of those bits are the other
+way round in the tables made before Pets, which of the game's own label tables names which data, and the layout
+of some script primitives. The list of the flag names in `mcp\catalog.js` is taken from SimPE; no code was
+copied, and none of SimPE's code is part of this repository. SimPE and pjse are free software under the GNU
+General Public License, version 2 or later (one file of pjse, `BhavWizPrim.cs`, is declared public domain by its
+licence file).
+
 ## Developer tools only
 
 **Lua 5.0.3** — Copyright (C) 1994-2003 Tecgraf, PUC-Rio. https://www.lua.org
