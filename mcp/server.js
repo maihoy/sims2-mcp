@@ -10,6 +10,7 @@ const path = require('path');
 const { BridgeClient, MOTIVE_MAP } = require('./bridge_client');
 const { ActionCatalog } = require('./catalog');
 const { WantsCatalog, readLiveWants } = require('./wants');
+const { Memories } = require('../tools/memories');
 
 const { findGameRoot, userDir } = require('../tools/paths');
 const userFolder = userDir();
@@ -20,6 +21,7 @@ const DOWNLOADS_DIR = process.env.SIMS2_DOWNLOADS_DIR || path.join(userFolder, '
 const bridge = new BridgeClient(BRIDGE_DIR);
 const catalog = new ActionCatalog(GAME_ROOT, DOWNLOADS_DIR);
 const wantsCatalog = new WantsCatalog(GAME_ROOT);
+const memories = GAME_ROOT ? new Memories(GAME_ROOT, userFolder) : null;
 
 // A command left in the folder by an earlier session (the game did not answer it) must not be the first
 // thing the game does when it is started: throw such leftovers away before anything else happens.
@@ -27,7 +29,7 @@ bridge.sweepStaleCommands('server start');
 
 const SERVER_INFO = {
   name: 'sims2-mcp',
-  version: '0.3.1',
+  version: '0.3.2',
 };
 
 const TOOLS = [
@@ -53,8 +55,20 @@ const TOOLS = [
     },
   },
   {
+    name: 'get_sim_memories',
+    description: 'Read the memories of Sims from the saved neighborhood: what happened to them, with whom, whether it was good or bad, and at what age. They are as of the last save (the file is written when the game saves), not live. By default every controllable Sim of the lot; optionally sim_id or neighbor_id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sim_id: { type: 'integer', description: 'Optional Sim object ID on the lot (from get_game_state).' },
+        neighbor_id: { type: 'integer', description: 'Optional Sim neighbor ID (also works for Sims who are not on the lot).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'list_objects',
-    description: 'List objects on the active lot with condition fields (dirty, broken, repairLevel, foodUnits, leadTile, location). By default hides internal/off-lot controllers (room=-1) unless include_hidden=true or category/query is provided. Use category=40 for hidden Food Menu object IDs (p0 for Fridge interactions), or broken_only/dirty_only to find items needing repair/cleaning.',
+    description: 'List objects on the active lot with condition fields (dirty, broken, repairLevel, foodUnits, leadTile, location) and a "kind" for the things that look alike (puddle, dish, weeds...). The list is a snapshot from the last dump: ageSeconds tells how old it is, refresh=true asks the game for a new one. By default hides internal/off-lot controllers (room=-1) unless include_hidden=true or category/query is provided. Use category=40 for hidden Food Menu object IDs (p0 for Fridge interactions), or broken_only/dirty_only to find items needing repair/cleaning.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -73,7 +87,7 @@ const TOOLS = [
   },
   {
     name: 'get_object_actions',
-    description: 'Look up pie-menu interactions (action_id + English name) for an object or Sim from Sims 2 TTAB/TTAs tables (including PersonGlobals for Sims and semiGlobal fallback for CC objects). Provide either object_id (from list_objects) or guid (decimal or 0xHEX).',
+    description: 'Look up pie-menu interactions (action_id + English name) for an object or Sim from Sims 2 TTAB/TTAs tables (including PersonGlobals for Sims and semiGlobal fallback for CC objects). Provide either object_id (from list_objects) or guid (decimal or 0xHEX). An object_id missing from the list triggers one refresh of the list. Comes with "hints" for the things a model tends to misread: a puddle (Mop Up; the rest is for pets), a dish (Clean Up), a phone (Call opens a menu on the player\'s screen).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -237,6 +251,33 @@ function sanitizeArg(s) {
   return String(s).replace(/[\r\n|]/g, ' ').trim();
 }
 
+// What a thing on the lot is, for the things that look alike in a list: a puddle and a dirty dish are both "dirty"
+function kindOf(name) {
+  const n = String(name || '');
+  if (/^Puddle/i.test(n)) return 'puddle';
+  if ((/^Food Dish|^Food - |Leftover/i.test(n)) && !/Menu$/.test(n)) return 'dish';
+  if (/^Weeds?/i.test(n)) return 'weeds';
+  if (/^Roaches/i.test(n)) return 'roaches';
+  if (/^Newspaper/i.test(n)) return 'newspaper';
+  if (/^Phone/i.test(n)) return 'phone';
+  if (/^Fridge/i.test(n)) return 'fridge';
+  if (/^Bed/i.test(n)) return 'bed';
+  if (/^Trash/i.test(n)) return 'trash';
+  if (/^Bookcase/i.test(n)) return 'bookcase';
+  return undefined;
+}
+
+// Short sentences about the objects whose menu a model misreads (seen in play on 2026-12-21)
+function hintsFor(name, actions, info) {
+  const hints = [];
+  const n = String(name || '');
+  if (/^Puddle/i.test(n)) hints.push('A puddle: a Sim removes it with Mop Up; the other entries (splash, lick, roll) are for pets and witches.');
+  if (kindOf(n) === 'dish') hints.push('Food or a dish: Clean Up makes a Sim take it away or wash it; Put Away Leftovers puts it into the fridge; Eat and Lick Clean are also there for pets.');
+  if (/^Phone/i.test(n)) hints.push('Call opens the menu of calls on the player\'s screen, and the player picks whom to call: a particular Sim cannot be called or invited through the bridge.');
+  if (/^Bed/i.test(n) && actions.some(a => /sleep/i.test(a.name))) hints.push('A double bed has several parts with different ids; any part with Sleep in its menu will do.');
+  return hints;
+}
+
 function assertControllableSim(simId) {
   const st = bridge.getState();
   if (!st || !Array.isArray(st.sims)) return null;
@@ -285,6 +326,41 @@ async function handleTool(name, args = {}) {
       return okJson(res);
     }
 
+    case 'get_sim_memories': {
+      if (!memories) return errText('The Sims 2 Legacy Collection was not found on this computer: set SIMS2_GAME_ROOT to its folder (the one that holds Base, EP1..EP9) in the MCP server configuration.');
+      const sims = bridge.getState().sims || [];
+      let targets;
+      if (typeof args.neighbor_id === 'number') {
+        targets = [{ neighborId: args.neighbor_id, name: (sims.find(s => s.neighborId === args.neighbor_id) || {}).name || '' }];
+      } else if (typeof args.sim_id === 'number') {
+        const s = sims.find(x => x.id === args.sim_id);
+        if (!s || !s.neighborId) return errText(`Sim ID ${args.sim_id} not found on the lot.`);
+        targets = [{ neighborId: s.neighborId, name: s.name }];
+      } else {
+        targets = sims.filter(s => s.controllable && s.neighborId).map(s => ({ neighborId: s.neighborId, name: s.name }));
+        if (!targets.length) return errText('No controllable Sim is on the lot right now; give a neighbor_id to read the memories of a Sim who is elsewhere.');
+      }
+      // the Sims are named in the language the lot shows them in: Russian when the lot shows Russian names
+      const lang = targets.some(t => /[^\u0000-\u007F]/.test(t.name || '')) ? 'ru' : 'en';
+      const objects = bridge.getObjects().objects || [];
+      const out = [];
+      let read = null, failure = null;
+      for (const t of targets) {
+        const lotSim = sims.find(s => s.neighborId === t.neighborId);
+        const lotObject = lotSim ? objects.find(o => o.id === lotSim.id && o.isPerson) : null;
+        try {
+          const r = memories.ofSim(t.neighborId, lotObject ? lotObject.guid : undefined, lang, Boolean(lotSim && lotSim.gender === 'female'));
+          read = r;
+          out.push({ neighborId: r.sim.neighborId, name: `${r.sim.first} ${r.sim.last}`.trim(), count: r.count, memories: r.memories.map(m => ({ type: m.type, name: m.name, nameEn: m.nameEn, negative: m.negative, ageDays: m.ageDays, ...(m.subject ? { subject: m.subject } : {}), text: m.text })) });
+        } catch (err) {
+          failure = failure || err.message;
+          out.push({ neighborId: t.neighborId, error: err.message });
+        }
+      }
+      if (!read) return errText(failure || 'The memories could not be read.');
+      return okJson({ source: 'the saved neighborhood file: as of the last save, not live', asOf: read.savedAt, neighborhood: read.neighborhood, language: lang === 'ru' ? 'Russian texts where the game has them, English otherwise' : 'English', sims: out });
+    }
+
     case 'list_objects': {
       if (args.refresh) {
         const r = await bridge.sendCmd('Objects', 10);
@@ -315,19 +391,22 @@ async function handleTool(name, args = {}) {
         totalOnLot: data.totalCount,
         matched: filtered.length,
         shown: Math.min(filtered.length, limit),
-        objects: filtered.slice(0, limit),
+        objects: filtered.slice(0, limit).map(o => ({ ...o, ...(kindOf(o.name) ? { kind: kindOf(o.name) } : {}) })),
       });
     }
 
     case 'get_object_actions': {
       if (!GAME_ROOT) return errText('The Sims 2 Legacy Collection was not found on this computer: set SIMS2_GAME_ROOT to its folder (the one that holds Base, EP1..EP9) in the MCP server configuration.');
       let guidInput = args.guid;
-      let lotObj = null;
+      let lotObj = null, refreshed = false;
       if (typeof args.object_id === 'number') {
-        const objs = bridge.getObjects();
-        lotObj = (objs.objects || []).find(o => o.id === args.object_id);
+        lotObj = (bridge.getObjects().objects || []).find(o => o.id === args.object_id);
         if (!lotObj) {
-          return errText(`Object ID ${args.object_id} not found in objects.txt (try list_objects with refresh=true).`);
+          // the list is a snapshot from its last dump: something bought or created since then is not in it yet
+          const r = await bridge.sendCmd('Objects', 10);
+          refreshed = r.ok;
+          if (r.ok) lotObj = (bridge.getObjects().objects || []).find(o => o.id === args.object_id);
+          if (!lotObj) return errText(`Object ID ${args.object_id} is not on the lot (the list was ${r.ok ? 'refreshed to be sure' : 'not refreshed: ' + r.error}). Read list_objects again: ids change when things are bought, created or removed.`);
         }
         guidInput = lotObj.guid;
       }
@@ -355,13 +434,16 @@ async function handleTool(name, args = {}) {
         const qLower = String(args.query).toLowerCase();
         actions = actions.filter(a => (re ? re.test(a.name) : a.name.toLowerCase().includes(qLower)));
       }
+      const hints = hintsFor(lotObj ? lotObj.name : info.name, info.actions, info);
       return okJson({
+        ...(refreshed ? { note: 'The object was not in the list; the list was refreshed from the game to find it.' } : {}),
         ...(lotObj ? {
           object_id: lotObj.id,
           lot_name: lotObj.name,
           room: lotObj.room,
           category: lotObj.category,
           isPerson: lotObj.isPerson,
+          ...(kindOf(lotObj.name) ? { kind: kindOf(lotObj.name) } : {}),
           ...(lotObj.broken ? { broken: true, repairLevel: lotObj.repairLevel } : {}),
           ...(lotObj.dirty ? { dirty: lotObj.dirty } : {}),
           ...(lotObj.foodUnits !== undefined ? { foodUnits: lotObj.foodUnits } : {}),
@@ -372,6 +454,7 @@ async function handleTool(name, args = {}) {
         source: info.source,
         ...(info.hint ? { hint: info.hint } : {}),
         ...(info.note ? { note: info.note } : {}),
+        ...(hints.length ? { hints } : {}),
         totalMatched: actions.length,
         actions,
       });

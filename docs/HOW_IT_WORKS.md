@@ -58,6 +58,16 @@ Read from object data in the per-frame script, after the game's own tests: broke
 
 `tools\read_wants.cs` opens the running `Sims2EP9.exe` with `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` only. It finds the wants simulator object by three table pointers whose offsets do not move with ASLR (`0x00F79D98`, `0x00F79E9C`, `0x00F79EB0` in version 1.18.0.189) and walks its maps of wants, fears and lifetime wants. The texts come from `TSData\Res\Text\Wants.package`.
 
+## 8. Memories of a Sim
+
+`tools\memories.js` reads them from the saved neighborhood, `Neighborhoods\<Nxxx>\<Nxxx>_Neighborhood.package`:
+
+- All memories are a flat list in the record NGBH (`0x4E474248`). One item is `[u32 type GUID][u32 3][u32 0][u32 n][n x u16 fields]`.
+- The type GUID is the GUID of an invisible object of the game named `Memory - …` (372 of them). Its catalog strings, CTSS `0x7D0` for a male owner and `0x7D1` for a female one, hold the name and the flavor text of the memory in every language of the game, with `$Subject` standing for the other Sim (language 1 is English, 13 is Russian).
+- The fields (16-bit each): `[0]` 4 marks a bad memory; `[3]` the owner's age in days; `[4]` the neighbor id of the subject, the owner when there is none; `[5..6]` the owner's GUID; `[7..11]` values such as relationship scores; `[12]`, only in the newer items with 13 fields, the owner's neighbor id. Items with 12 fields are older: their owner is known by the GUID alone.
+- A Sim's record `0xAACE2EFB` (instance = neighbor id) holds the Sim's GUID at offset 476. The character package in `Characters\` with that GUID holds the first and last name in its CTSS `0x7D0`, in language 1 and, where the Sim was named in another language, in that language's entry.
+- In the running game the memories of the Sims on the lot are in a list of 28-byte records `[type GUID][owner GUID][flags][three values]` — without the subject — and the events of the session being played are not written to the file on saving. That is why the tool reads the file and says that it is as of the last save.
+
 ## 8. Rules learned the hard way
 
 - **Never run game scripts from the per-frame callback.** Two crashes, same null call.

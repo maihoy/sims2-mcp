@@ -97,6 +97,7 @@ A prompt to start a co-player session:
 |---|---|
 | `get_game_state` | Clock, speed, pause, free will, family funds, lot type, `lotHealth` (fires, broken objects, dirty plumbing, dirty dishes and spoiled food, puddles, weeds, roaches, bills, clutter, food in fridges, vehicles), every Sim (role, needs, skills, personality, aspiration, 10 hobbies, 18 interests, current interaction, queue) and relationships. |
 | `get_sim_wants` | Live wants, fears, locked wants and the lifetime want of each household Sim, in English and in the game's language. Needs `read_wants.exe` (step 3 of the install). |
+| `get_sim_memories` | The memories of Sims, read from the saved neighborhood: what happened, with whom, whether it was good or bad, at what age — in English and in the game's language. As of the last save. |
 | `list_objects` | Objects of the lot with condition fields; filters by name, room, category, broken or dirty. |
 | `get_object_actions` | Pie-menu interactions of an object or a Sim: the `action_id` to queue and its name, read from the game's files (including custom content). |
 | `push_interaction` | Queues an interaction for a Sim. Works while the game runs unpaused. |
@@ -150,7 +151,9 @@ So keep the game at a speed the model can keep up with, and let it read the stat
 ## Limits and known gaps
 
 - The structure offsets of the wants reader fit `Sims2EP9.exe` 1.18.0.189 only. With another version `get_sim_wants` says that the simulator was not found; nothing else is affected.
-- `list_objects` reads a snapshot written when the lot was loaded. Ask for `refresh: true` when things changed.
+- `list_objects` reads a snapshot written when the lot was loaded. `ageSeconds` tells how old it is; ask for `refresh: true` when things changed. An object id that is not in the snapshot makes `get_object_actions` refresh the list once. Things that look alike carry a `kind` (puddle, dish, weeds, phone…) and `get_object_actions` adds `hints` for them: a puddle is mopped up, a dish is cleaned up, and the entries around them are for pets.
+- **A particular Sim cannot be called or invited through the bridge.** The phone's "Call" opens the menu of calls on the player's screen, and the player chooses. Leave phone calls to the player.
+- **Memories arrive with a delay.** `get_sim_memories` reads the saved neighborhood. In play it was seen that the events of the session that is being played (a first kiss, an engagement) were not in that file even after saving: they get there later. What a Sim remembers from before is complete.
 - `get_object_actions` looks through the game's packages before Downloads, so a mod that replaces a stock object with the same id is not seen.
 - A few objects are known to the game under an id that no definition has. The server then looks for the definition by the object's name; for one such object on the test lot (a dishwasher) even that found nothing, and the tool says so.
 - Everything was tried on one installation of the game, with Russian and English game texts. Other game languages were not tried.

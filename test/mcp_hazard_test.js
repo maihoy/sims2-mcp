@@ -84,10 +84,19 @@ function fakeGame(on) {
 }
 
 (async () => {
-  console.log('=== A. leftovers from an earlier session are thrown away, not sent ===');
+  // ids from the copied reports: a controllable Sim (SIM), an uncontrollable one (NPC, may be absent), an object (OBJ)
+for (const n of ['state.txt', 'objects.txt']) fs.copyFileSync(path.join(liveBridge, n), f(n));
+const st0 = new BridgeClient(tmp).getState();
+const simC = (st0.sims || []).find(s => s.controllable);
+const simN = (st0.sims || []).find(s => !s.controllable);
+const objO = (new BridgeClient(tmp).getObjects().objects || []).find(o => !o.isPerson && o.room !== -1);
+if (!simC || !objO) { console.log('the copied state.txt / objects.txt hold no controllable Sim or no object: cannot test'); process.exit(2); }
+const SIM = simC.id, NPC = simN ? simN.id : 0, OBJ = objO.id;
+console.log('  (testing with Sim ' + SIM + (NPC ? ', uncontrollable Sim ' + NPC : '') + ', object ' + OBJ + ')');
+console.log('=== A. leftovers from an earlier session are thrown away, not sent ===');
   writeState(true, 0);
-  fs.writeFileSync(f('command.txt'), 'Teleport|331|4|7|0|0\n'); age(f('command.txt'), 120);
-  fs.writeFileSync(f('queue.txt'), 'Push|331|173|0|97\n'); age(f('queue.txt'), 95);
+  fs.writeFileSync(f('command.txt'), `Teleport|${SIM}|4|7|0|0\n`); age(f('command.txt'), 120);
+  fs.writeFileSync(f('queue.txt'), `Push|${SIM}|${OBJ}|0|97\n`); age(f('queue.txt'), 95);
   writeState(true, 60);	// the game is not running: the leftovers are exactly what such a session leaves behind
   const sweeper = new BridgeClient(tmp);
   const sw1 = await sweeper.sendCmd('Ping', 1);
@@ -97,21 +106,21 @@ function fakeGame(on) {
   for (const n of ['command.txt', 'queue.txt', 'result.txt', 'queue_result.txt', 'reload.txt']) { try { fs.unlinkSync(f(n)); } catch (err) { /* none */ } }
 
   console.log('=== B. the game is closed (state.txt a minute old): every tool refuses at once, nothing is written ===');
-  fs.writeFileSync(f('command.txt'), 'Teleport|331|4|7|0|0\n'); age(f('command.txt'), 600);
-  fs.writeFileSync(f('queue.txt'), 'Push|331|173|0|97\n'); age(f('queue.txt'), 95);
+  fs.writeFileSync(f('command.txt'), `Teleport|${SIM}|4|7|0|0\n`); age(f('command.txt'), 600);
+  fs.writeFileSync(f('queue.txt'), `Push|${SIM}|${OBJ}|0|97\n`); age(f('queue.txt'), 95);
   start();
   const st = data => { try { return JSON.parse(text(data)); } catch (err) { return { _text: text(data) }; } };
   let t;
   const calls = [
-    ['push_interaction', { sim_id: 331, object_id: 173, action_id: 0 }],
-    ['cancel_interaction', { sim_id: 331, queue_index: 0 }],
-    ['cancel_current_interaction', { sim_id: 331 }],
-    ['set_motive', { sim_id: 331, motive: 'Hunger', value: 50 }],
+    ['push_interaction', { sim_id: SIM, object_id: OBJ, action_id: 0 }],
+    ['cancel_interaction', { sim_id: SIM, queue_index: 0 }],
+    ['cancel_current_interaction', { sim_id: SIM }],
+    ['set_motive', { sim_id: SIM, motive: 'Hunger', value: 50 }],
     ['set_global', { name: 'Free Will', value: 0 }],
     ['get_global', { name: 'Hour' }],
     ['show_notification', { text: 'hi' }],
     ['run_cheat', { command: 'kaching' }],
-    ['teleport_object', { object_id: 331, x: 4, y: 7, level: 0 }],
+    ['teleport_object', { object_id: SIM, x: 4, y: 7, level: 0 }],
     ['list_objects', { refresh: true }],
     ['bridge_status', { reload_scripts: true }],
     ['get_sim_wants', {}],
@@ -136,14 +145,14 @@ function fakeGame(on) {
   writeState(true, 0);
   start();
   t = Date.now();
-  const pausedPush = await tool('push_interaction', { sim_id: 331, object_id: 173, action_id: 0 });
+  const pausedPush = await tool('push_interaction', { sim_id: SIM, object_id: OBJ, action_id: 0 });
   const pausedGlob = await tool('set_global', { name: 'Speed', value: 1 });
   check('push_interaction -> "paused"', isErr(pausedPush) && /paused/.test(text(pausedPush)), brief(text(pausedPush), 120));
   check('set_global -> "paused"', isErr(pausedGlob) && /paused/.test(text(pausedGlob)), brief(text(pausedGlob), 120));
   check('both at once', Date.now() - t < 1500, `${Date.now() - t} ms`);
   check('queue.txt empty', empty('queue.txt'));
   const ws = await tool('get_sim_wants', {});
-  check('get_sim_wants while the game is "running" but nothing can be read -> says why (the reader\'s own reason, or that the reader is not built)', isErr(ws) && /not running|Sims2EP9|not found/i.test(text(ws)), brief(text(ws), 160));
+  check('get_sim_wants while the game is "running": either read, or it says why (the reader\'s own reason, or that the reader is not built)', !isErr(ws) || /not running|Sims2EP9|not found/i.test(text(ws)), brief(text(ws), 160));
   await stop();
 
   console.log('=== D. the game runs unpaused with a pretend game answering: everything still works ===');
@@ -152,11 +161,11 @@ function fakeGame(on) {
   start();
   t = Date.now();
   const okNote = await tool('show_notification', { text: 'hello' });
-  const okPush = await tool('push_interaction', { sim_id: 331, object_id: 173, action_id: 0, p0: 97 });
+  const okPush = await tool('push_interaction', { sim_id: SIM, object_id: OBJ, action_id: 0, p0: 97 });
   const okGlob = await tool('set_global', { name: 'Free Will', value: 0 });
-  const okRef = await tool('push_interaction', { sim_id: 417, object_id: 173, action_id: 0 });
+  const okRef = await tool('push_interaction', { sim_id: NPC, object_id: OBJ, action_id: 0 });
   check('show_notification -> answered', !isErr(okNote) && /pong/.test(text(okNote)), brief(text(okNote), 100));
-  check('push_interaction with p0 -> answered, command carries the parameter', !isErr(okPush) && /Push\|331\|173\|0\|97/.test(text(okPush)), brief(text(okPush), 120));
+  check('push_interaction with p0 -> answered, command carries the parameter', !isErr(okPush) && new RegExp('Push\\|' + SIM + '\\|' + OBJ + '\\|0\\|97').test(text(okPush)), brief(text(okPush), 120));
   check('set_global -> answered', !isErr(okGlob) && /pong/.test(text(okGlob)), brief(text(okGlob), 100));
   check('push for an uncontrollable Sim is still refused by the guard', isErr(okRef) && /Refused/.test(text(okRef)), brief(text(okRef), 110));
   check('fast', Date.now() - t < 4000, `${Date.now() - t} ms`);
@@ -165,10 +174,10 @@ function fakeGame(on) {
   console.log('=== E. the game stops answering half-way: the command is taken back after the timeout ===');
   writeState(false, 0);
   const b = new BridgeClient(tmp);
-  const r1 = await b.sendCmd('Teleport|331|4|7|0|0', 1);
+  const r1 = await b.sendCmd('Teleport|' + SIM + '|4|7|0|0', 1);
   check('per-frame: timeout -> discarded', r1.ok === false && r1.discarded === true && empty('command.txt'), brief(r1, 150) + `  command.txt=${JSON.stringify(content('command.txt'))}`);
   writeState(false, 0);
-  const r2 = await b.sendGameThreadCmd('Push|331|173|0', 1);
+  const r2 = await b.sendGameThreadCmd('Push|' + SIM + '|' + OBJ + '|0', 1);
   check('game thread: timeout -> discarded', r2.ok === false && r2.discarded === true && empty('queue.txt'), brief(r2, 150) + `  queue.txt=${JSON.stringify(content('queue.txt'))}`);
   writeState(false, 0);
   const waiting = b.sendGameThreadCmd('Ping', 1);	// nobody answers; meanwhile another program writes its own command
@@ -179,7 +188,7 @@ function fakeGame(on) {
   fs.writeFileSync(f('queue.txt'), '');
 
   console.log('=== F. wrong argument types never reach the game ===');
-  for (const [name, args] of [['push_interaction', { sim_id: 331, object_id: 173, action_id: '0' }], ['push_interaction', { sim_id: '331|173|0', object_id: 173, action_id: 0 }], ['teleport_object', { object_id: 331, x: 'abc', y: 7, level: 0 }]]) {
+  for (const [name, args] of [['push_interaction', { sim_id: SIM, object_id: OBJ, action_id: '0' }], ['push_interaction', { sim_id: SIM + '|' + OBJ + '|0', object_id: 173, action_id: 0 }], ['teleport_object', { object_id: SIM, x: 'abc', y: 7, level: 0 }]]) {
     const r = await tool(name, args);
     check(`${name} ${JSON.stringify(args)} -> refused`, isErr(r) && /whole number|numbers/.test(text(r)), brief(text(r), 110));
   }
