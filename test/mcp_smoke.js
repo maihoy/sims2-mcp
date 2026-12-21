@@ -90,9 +90,30 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   const puddle = objects.find(o => /^Puddle/.test(o.name));
   if (puddle) { const k = dataOf(await tool('list_objects', { query: 'Puddle' })); check('a puddle is marked kind "puddle"', k.objects.length > 0 && k.objects.every(o => o.kind === 'puddle')); }
 
-  if (fridge) {
-    const fr = dataOf(await tool('get_object_actions', { object_id: fridge.id, query: 'Meal|Snack' }));
-    check('get_object_actions by object_id + query (fridge)', fr.object_id === fridge.id && fr.actions.length > 0 && fr.actions.every(a => /meal|snack/i.test(a.name)), brief(fr.actions.map(a => `${a.action_id}=${a.name.trim()}`)));
+  const toolsDir = path.join(mcpDir, '..', 'tools');
+  const { findGameRoot, gamePackages, userDir } = require(path.join(toolsDir, 'paths.js'));
+  const gameRoot = findGameRoot();
+  // several fridges may stand on the lot and the menu of one of them may be unknown: the first that answers counts
+  let fr = null, frFor = null;
+  const frErrors = [];
+  for (const f of objects.filter(o => /^Fridge/.test(o.name))) {
+    const a = dataOf(await tool('get_object_actions', { object_id: f.id, query: 'Meal|Snack' }));
+    if (a && a.actions) { fr = a; frFor = f; break; }
+    frErrors.push(`${f.id} ${f.name}: ${(a && a.error) || 'no answer'}`);
+  }
+  check('get_object_actions by object_id + query (fridge)', Boolean(fr) && fr.object_id === frFor.id && fr.actions.length > 0 && fr.actions.every(a => /meal|snack/i.test(a.name)), fr ? brief(fr.actions.map(a => `${a.action_id}=${a.name.trim()}`)) : (frErrors.join('; ') || '(no fridge on this lot)'));
+  // object definitions are not only in objects.package: the stuff packs and Overrides hold some of them
+  if (gameRoot) {
+    const listed = gamePackages(gameRoot).map(p => p.toLowerCase());
+    const beyond = [];
+    for (const name of fs.readdirSync(gameRoot)) for (const parts of [['TSData', 'Res', 'StuffPack', 'Objects'], ['TSData', 'Res', 'Overrides']]) {
+      const d = path.join(gameRoot, name, ...parts);
+      if (fs.existsSync(d)) for (const f of fs.readdirSync(d)) if (/\.package$/i.test(f)) beyond.push(path.join(d, f));
+    }
+    check('object definitions beyond objects.package are listed too (stuff packs, Overrides)', beyond.length > 0 && beyond.every(p => listed.includes(p.toLowerCase())), `${listed.length} packages listed, ${beyond.length} of them beyond objects.package`);
+    const rom = dataOf(await tool('get_object_actions', { guid: '0x74895256' }));
+    if (rom && rom.error) check('get_object_actions for a stuff pack object (Fridge - Romantic, SP7) -> unknown only without the pack', !fs.existsSync(path.join(gameRoot, 'SP7', 'TSData', 'Res', 'StuffPack', 'Objects', 'SPObjects.package')), brief(rom));
+    else check('get_object_actions for a stuff pack object (Fridge - Romantic, SP7)', Boolean(rom && rom.name) && /Romantic/i.test(rom.name) && (rom.actions || []).length > 0, brief(rom && { name: rom.name, source: rom.source, actions: (rom.actions || []).length }));
   }
   if (person) {
     const pe = dataOf(await tool('get_object_actions', { object_id: person.id, query: '^Talk|^Hug|^Greet|^Entertain|^Play' }));
@@ -136,11 +157,8 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   check('get_sim_memories with a wrong source -> clean error', isErr(memBad) && /source/.test(textOf(memBad)));
 
   // the formatter of live records, on records made from the saved ones
-  const toolsDir = path.join(mcpDir, '..', 'tools');
   const { Memories } = require(path.join(toolsDir, 'memories.js'));
-  const { findGameRoot, userDir } = require(path.join(toolsDir, 'paths.js'));
   const { readPackage, close } = require(path.join(toolsDir, 'dbpf.js'));
-  const gameRoot = findGameRoot();
   if (!gameRoot) check('memories formatter -> the game is installed (skipped: game root not found)', true, 'skipped');
   else {
     const user = userDir();

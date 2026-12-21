@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { readPackage, getBody, close, hex8 } = require('../tools/dbpf');
 const { parseTTAB } = require('../tools/ttab');
+const { gamePackages } = require('../tools/paths');
 const T = require('../tools/ts2');
 
 const OBJD = 0x4F424A44;
@@ -37,27 +38,6 @@ function parseGuid(guidInput) {
   if (/^-?\d+$/.test(s)) return Number(s) >>> 0;
   if (/^[0-9a-f]{1,8}$/i.test(s)) return parseInt(s, 16) >>> 0;
   return NaN;
-}
-
-function packRank(pkgPath) {
-  const tag = path.basename(path.dirname(path.dirname(path.dirname(path.dirname(pkgPath)))));
-  const ep = /^EP(\d+)$/i.exec(tag);
-  if (ep) return 100 + Number(ep[1]);
-  const sp = /^SP(\d+)$/i.exec(tag);
-  if (sp) return 50 + Number(sp[1]);
-  return 0;
-}
-
-function listGamePackages(gameRoot) {
-  if (!gameRoot || !fs.existsSync(gameRoot)) return [];
-  const files = [];
-  for (const entry of fs.readdirSync(gameRoot)) {
-    const p = path.join(gameRoot, entry, 'TSData', 'Res', 'Objects', 'objects.package');
-    if (fs.existsSync(p)) files.push(p);
-  }
-  // Newest EP first because EP9 is cumulative and overrides older packages.
-  files.sort((a, b) => packRank(b) - packRank(a));
-  return files;
 }
 
 function walkPackages(dir, out = []) {
@@ -191,7 +171,8 @@ class ActionCatalog {
   }
 
   _getGameFiles() {
-    if (!this.gameFiles) this.gameFiles = listGamePackages(this.gameRoot);
+    // newest first: a later pack overrides an earlier one, and Overrides\*.package overrides objects.package
+    if (!this.gameFiles) this.gameFiles = gamePackages(this.gameRoot).reverse();
     return this.gameFiles;
   }
 

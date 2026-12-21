@@ -76,11 +76,18 @@ function findGameRoot(env = process.env) {
 }
 
 // Every package of the game that holds object definitions, oldest first (a later one overrides an earlier one).
+// They are not only objects.package: the stuff packs keep theirs in StuffPack\Objects\SPObjects.package, and
+// later packs override single objects in Overrides\*.package — "Fridge - Romantic" of SP7 is defined only there.
 function gamePackages(gameRoot) {
   const out = [];
-  for (const ep of fs.readdirSync(gameRoot)) {
-    const p = path.join(gameRoot, ep, 'TSData', 'Res', 'Objects', 'objects.package');
-    if (fs.existsSync(p)) out.push(p);
+  if (!gameRoot || !fs.existsSync(gameRoot)) return out;
+  const rank = name => { const ep = /^EP(\d+)$/i.exec(name), sp = /^SP(\d+)$/i.exec(name); return ep ? 100 + Number(ep[1]) : sp ? 50 + Number(sp[1]) : 0; };
+  for (const name of fs.readdirSync(gameRoot).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))) {
+    for (const parts of [['TSData', 'Res', 'Objects'], ['TSData', 'Res', 'StuffPack', 'Objects'], ['TSData', 'Res', 'Overrides']]) {
+      const dir = path.join(gameRoot, name, ...parts);
+      if (!fs.existsSync(dir)) continue;
+      for (const f of fs.readdirSync(dir)) if (/\.package$/i.test(f)) out.push(path.join(dir, f));
+    }
   }
   return out;
 }

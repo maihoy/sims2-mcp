@@ -40,7 +40,7 @@ The primitive **0x0D** queues an interaction of an object for a Sim exactly as a
 - Operand `[14]` bit `0x01`: **the caller's parameters 0..3 become the arguments of the queued interaction.** Without it the arguments are zero, and many interactions refuse to start: the fridge's "Have a Snack", for one, begins with a check of parameter 0.
 - The Sim is the Stack Object. On refusal the caller's object data `0x34` says why: 1 no priority, 2 the test tree said no, 3 queue full, 4 sub-queue full, 6 not allowed now.
 
-**The interaction number is the string index of the line** in the object's pie-menu table (TTAB) — the index of its English name in the text table (TTAs) — not the position of the line. `get_object_actions` reads both tables from the packages.
+**The interaction number is the string index of the line** in the object's pie-menu table (TTAB) — the index of its English name in the text table (TTAs) — not the position of the line. `get_object_actions` reads both tables from the packages. They are not only in `objects.package` of each pack: the stuff packs keep their objects in `StuffPack\Objects\SPObjects.package`, and the later packs override single objects in `Overrides\*.package`. "Fridge - Romantic" of SP7 is defined only there, so all three places are read, the newest first.
 
 ## 4. Simulator globals
 
