@@ -27,6 +27,30 @@ const PERSON_GLOBALS_TTAB = 0x81;
 // with p0 = the chosen Sim), an internal state, or the target Sim's part of an interaction.
 const HIDE_MENU = 0x109;
 
+// What the 32 flag bits of a pie-menu line say, by the names SimPE's TTAB editor gives them (pjse,
+// TtabForm.resx and PJSE_help/PieMenus.htm): above all, which Sims may use the line. The names are those of
+// table format 0x54 and later (Pets); in the older tables bits 4, 5 and 6 mean the opposite (TtabForm.doFlags
+// flips them). "demo child" is SimPE's own "not sure", so it is not read as a stage of life.
+const TTAB_FLAG_BITS = ['visitor', 'joinable', 'immediately', 'consecutive', 'children', 'demo child', 'adults', 'debug menu', 'auto first', 'toddlers', 'elders', 'teens', 'dogs', 'cats', 'allow nested', 'nest',
+  'babies', '?', '?', '?', '?', '?', '?', '?', 'puppies', 'kittens', 'elder big dogs', 'elder cats', 'adult small dogs', 'elder small dogs', '?', '?'];
+const STAGE_OF_BIT = { 16: 'baby', 9: 'toddler', 4: 'child', 11: 'teen', 6: 'adult', 10: 'elder' };
+const PET_BITS = [12, 13, 24, 25, 26, 27, 28, 29];
+const STAGE_ORDER = ['baby', 'toddler', 'child', 'teen', 'adult', 'elder'];
+
+// ages: the stages of life the line is flagged for, in the order of life; pets: the animals it is flagged for.
+// Both empty: a line the flags say nothing about (an internal one, usually).
+function decodeTtabFlags(flags, version) {
+  let f = flags >>> 0;
+  if (version < 0x54) f ^= 0x70; // children, "demo child" and adults are the other way round before Pets
+  const stages = new Set(), pets = [];
+  for (let b = 0; b < 32; b++) {
+    if (!(f & (1 << b))) continue;
+    if (STAGE_OF_BIT[b]) stages.add(STAGE_OF_BIT[b]);
+    else if (PET_BITS.includes(b)) pets.push(TTAB_FLAG_BITS[b]);
+  }
+  return { ages: STAGE_ORDER.filter(s => stages.has(s)), pets };
+}
+
 function ts2GroupHash(name) {
   let crc = 0xB704CE;
   const s = String(name).toLowerCase();
@@ -96,6 +120,7 @@ class ActionCatalog {
       const key = `${l.stringIndex}:${text}`;
       if (seen.has(key)) continue;
       seen.add(key);
+      const decoded = decodeTtabFlags(l.flags, parsed.version);
       actions.push({
         action_id: l.stringIndex,
         name: text,
@@ -104,6 +129,8 @@ class ActionCatalog {
         test_bhav: `0x${l.test.toString(16).toUpperCase()}`,
         autonomy: l.autonomy,
         flags: `0x${l.flags.toString(16).toUpperCase()}`,
+        ages: decoded.ages,
+        ...(decoded.pets.length ? { pets: decoded.pets } : {}),
         debug_only: Boolean(l.flags & 0x80) || text.startsWith('*'),
         ...(hideMenuTest && l.test === HIDE_MENU ? { hidden: true } : {}),
       });
@@ -339,7 +366,7 @@ class ActionCatalog {
       return 'FoodContainer Dynamic Menu: action_id 0 = Resume Cooking, action_id 1 = Clean Up w/o Dish; both require p0 = object_id of the Food object inside the container (same location).';
     }
     if (/^crib/i.test(semiGlobal)) {
-      return 'A crib is used by an older Sim (a teen or an adult) with object_id = the crib: 0 "Put To Bed" with p0 = the baby\'s or toddler\'s Sim id puts the child in (the crib must be empty; the game offers it when the child is tired, Energy <= -50), 2 "Get Sleeper Out" takes the child out and 7 "Tuck In..." tucks in the child sleeping there (both without p0). There is no Sleep here, and a baby or toddler never sleeps in a bed. The lines marked hidden (Put In Crib, Be Put To Bed, In Crib, Let Sleeper Out 9) are the internal parts of these interactions, not pie-menu entries: the game refused them when they were pushed on 2026-12-21. "Test Cancel Interaction" (5) and "Be Tested" (6) have no test function at all: they are the game\'s own service lines, not Sleep.';
+      return 'A crib is used by an older Sim (a teen or an adult; the lines are flagged for teens and older) with object_id = the crib: 0 "Put To Bed" with p0 = the baby\'s or toddler\'s Sim id puts the child in (the crib must be empty; the game offers it when the child is tired, Energy <= -50), 2 "Get Sleeper Out" takes the child out and 7 "Tuck In..." tucks in the child sleeping there (both without p0). There is no Sleep here, and a baby or toddler never sleeps in a bed. The lines marked hidden (Put In Crib, Be Put To Bed, In Crib, Let Sleeper Out) are the internal parts of these interactions, not pie-menu entries: "Put In Crib" and "Let Sleeper Out" 9 are flagged for teens and older like their parents, "Be Put To Bed" and "In Crib" for the child (they are what runs on the child). On 2026-12-21 a co-player pushed "Put In Crib" to the toddler himself, and "Test Cancel Interaction" as if it were Sleep: the game refused the first, as it refuses any line that is not flagged for the Sim\'s stage of life, and never answered the second. "Test Cancel Interaction" (5) and "Be Tested" (6) have no test function at all: they are the game\'s own service lines, not Sleep.';
     }
     if (/^bed/i.test(semiGlobal)) {
       return 'Beds are for children and older: a baby or toddler cannot Sleep or Relax here (a toddler sleeps in a crib, put to bed by an older Sim). 0 and 5 are both "Sleep".';
@@ -394,4 +421,4 @@ class ActionCatalog {
   }
 }
 
-module.exports = { ActionCatalog, parseGuid };
+module.exports = { ActionCatalog, parseGuid, decodeTtabFlags };

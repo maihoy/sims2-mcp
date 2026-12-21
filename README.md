@@ -99,8 +99,8 @@ A prompt to start a co-player session:
 | `get_sim_wants` | Live wants, fears, locked wants and the lifetime want of each household Sim, in English and in the game's language. Needs `read_wants.exe` (step 3 of the install). |
 | `get_sim_memories` | The memories of Sims: what happened, with whom, whether it was good or bad, and when — in English and in the game's language. By default live from the running game for the Sims it has loaded (with the moment they were read), and the last save with dates for the others. The live part needs `read_wants.exe` (step 3 of the install). |
 | `list_objects` | Objects of the lot with condition fields; filters by name, room, category, broken or dirty. The list is a snapshot; one older than 15 seconds is asked for again from the game by itself (`refreshed: true`), `refresh: false` reads it as it is. |
-| `get_object_actions` | Pie-menu interactions of an object or a Sim: the `action_id` to queue and its name, read from the game's files and from Downloads, custom content first, as the game does. Lines with `hidden: true` are not pie-menu entries but the internal parts of an interaction (a menu's choice, a state): their parent is queued instead, usually with `p0` = the chosen Sim. Comes with hints for what is easy to misread: a crib, a fridge and a bed where a baby or toddler is concerned, a puddle, a phone. |
-| `push_interaction` | Queues an interaction for a Sim. Works while the game runs unpaused. For a baby or toddler the older Sim is the one who acts, with `p0` = the child's Sim id: on a crib `0` Put To Bed, on a fridge `10` Baby Bottle (a toddler) or `4` Feed Baby (a baby). |
+| `get_object_actions` | Pie-menu interactions of an object or a Sim: the `action_id` to queue, its name, and `ages` — the stages of life the line is flagged for (the game refuses a Sim outside them) —, read from the game's files and from Downloads, custom content first, as the game does. Lines with `hidden: true` are not pie-menu entries but the internal parts of an interaction (a menu's choice, a state): their parent is queued instead, usually with `p0` = the chosen Sim. Comes with hints for what is easy to misread: a crib, a fridge and a bed where a baby or toddler is concerned, a puddle, a phone. |
+| `push_interaction` | Queues an interaction for a Sim. Works while the game runs unpaused; when the game refuses it because the Sim's stage of life is not among the line's `ages`, the error says so. For a baby or toddler the older Sim is the one who acts, with `p0` = the child's Sim id: on a crib `0` Put To Bed, on a fridge `10` Baby Bottle (a toddler) or `4` Feed Baby (a baby). |
 | `cancel_interaction` | Cancels a waiting interaction of a Sim's queue. |
 | `cancel_current_interaction` | Stops an endless current interaction (sleeping, reading, swinging). |
 | `set_motive` | Sets one need from −100 to 100. |
@@ -112,7 +112,7 @@ A prompt to start a co-player session:
 
 ### Action ids
 
-`action_id` is the string index of a line in the object's pie-menu table. `get_object_actions` lists them for anything on the lot. Some that were tried in the game:
+`action_id` is the string index of a line in the object's pie-menu table. `get_object_actions` lists them for anything on the lot, each with `ages`, the stages of life the line is flagged for: the game refuses a Sim outside them, so compare `ages` with the Sim's `lifeStage` first. Some that were tried in the game:
 
 | Object | `action_id` = interaction |
 |---|---|

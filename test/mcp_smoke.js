@@ -176,12 +176,27 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   check('a fridge: feeding a child is 10 "Baby Bottle" / 4 "Feed Baby", and 15/16 are their hidden parts', /Fridge/.test(bottle.name || '') && lineOf(bottle, 10) && /Baby Bottle/.test(lineOf(bottle, 10).name) && lineOf(bottle, 10).hidden !== true && lineOf(bottle, 4) && lineOf(bottle, 4).hidden !== true && [15, 16].every(id => lineOf(bottle, id) && lineOf(bottle, id).hidden === true) && /Baby Bottle/.test(bottle.hint || '') && /Food Menu/.test(bottle.hint || ''), brief({ name: bottle.name, lines: [4, 10, 15, 16].map(id => { const a = lineOf(bottle, id); return a ? `${id}=${a.name.trim()}${a.hidden ? ' [hidden]' : ''}` : `${id}=?`; }) }, 200));
   const bed = dataOf(await tool('get_object_actions', { guid: '0x9BACC04F' }));
   check('a bed: the hint says that babies and toddlers cannot use it', /Bed/.test(bed.name || '') && /children and older/.test(bed.hint || '') && Array.isArray(bed.hints) && bed.hints.some(h => /crib/.test(h)), brief({ hint: bed.hint, hints: bed.hints }, 260));
+  let care = null;
   if (person) {
-    const care = dataOf(await tool('get_object_actions', { object_id: person.id, include_debug: true, query: 'Toss In Air|Teach To|Cuddle With|Change Diaper|Peek' }));
+    care = dataOf(await tool('get_object_actions', { object_id: person.id, include_debug: true, query: 'Toss In Air|Teach To|Cuddle With|Change Diaper|Peek' }));
     check('a Sim: the care for babies and toddlers, and the hint that tells the pets\' lines from the care', [97, 124, 128, 129, 460, 461].every(id => lineOf(care, id)) && lineOf(care, 124).debug_only === true && lineOf(care, 460).debug_only !== true && /pets/.test(care.hint || '') && /fridge/.test(care.hint || '') && /crib/.test(care.hint || ''), brief(care.actions.map(a => `${a.action_id}=${a.name.trim()}${a.debug_only ? ' [*]' : ''}`), 240));
     const carePlain = dataOf(await tool('get_object_actions', { object_id: person.id, query: 'Toss In Air|Teach To' }));
     check('...the starred care lines (*Teach To Walk, *Toss In Air) only with include_debug', carePlain.actions.length === 1 && carePlain.actions[0].action_id === 460, brief(carePlain.actions.map(a => `${a.action_id}=${a.name.trim()}`)));
   }
+  // ...and who may use a line: the flags of its table, read as SimPE's TTAB editor reads them (pjse). The game
+  // refuses a push for a Sim outside them - that is what the refusals of 2026-12-21 were
+  const { decodeTtabFlags } = require(path.join(mcpDir, 'catalog.js'));
+  const agesOf = (res, id) => { const a = lineOf(res, id); return a && Array.isArray(a.ages) ? a.ages.join(',') : null; };
+  const shown = (res, ids) => ids.map(id => { const a = lineOf(res, id); return a ? `${id}=${a.name.trim()} [${Array.isArray(a.ages) ? a.ages.join(',') : '?'}${a.pets ? ' + ' + a.pets.join(',') : ''}]` : `${id}=?`; }).join('  ');
+  const petsOf = (res, id) => (lineOf(res, id) || {}).pets || [];
+  check('every line says which stages of life it is flagged for (ages)', [crib, bottle, bed].concat(care ? [care] : []).every(r => (r.actions || []).length > 0 && r.actions.every(a => Array.isArray(a.ages))), brief(shown(crib, [0, 2]) + '  ' + shown(bottle, [0, 2]) + '  ' + shown(bed, [0, 3]), 300));
+  check('a crib: Put To Bed and Get Sleeper Out for teens and older, the child\'s own lines for babies and toddlers, the chew line for the animals', agesOf(crib, 0) === 'teen,adult,elder' && agesOf(crib, 2) === 'teen,adult,elder' && agesOf(crib, 1) === 'baby,toddler' && agesOf(crib, 4) === 'baby,toddler' && agesOf(crib, 11) === '' && petsOf(crib, 11).includes('dogs') && petsOf(crib, 11).includes('cats'), brief(shown(crib, [0, 1, 2, 4, 11]), 260));
+  check('a fridge: Have a Meal is not for children, Have a Snack is', agesOf(bottle, 2) === 'teen,adult,elder' && agesOf(bottle, 0) === 'child,teen,adult,elder', brief(shown(bottle, [0, 2, 4, 10]), 220));
+  check('a bed: Jump On Bed for children only, Sleep for children and older and for the pets', agesOf(bed, 3) === 'child' && agesOf(bed, 0) === 'child,teen,adult,elder' && petsOf(bed, 0).includes('dogs') && petsOf(bed, 0).includes('cats'), brief(shown(bed, [0, 3]), 220));
+  if (care) check('a Sim: flirting and changing a diaper for teens and older, the pets\' lines for the animals', agesOf(care, 97) === 'teen,adult,elder' && agesOf(care, 124) === 'teen,adult,elder' && [460, 461].every(id => petsOf(care, id).length > 0), brief(shown(care, [97, 124, 460, 461]), 260));
+  // the same flags before Pets (table format below 0x54): there "children", "demo child" and "adults" are the other way round
+  const oldAges = f => decodeTtabFlags(f, 0x4D).ages.join(',');
+  check('tables from before Pets: bits 4-6 read the other way round (a "Use" flagged 0x0C04 is for children and older)', oldAges(0x0C04) === 'child,teen,adult,elder' && decodeTtabFlags(0x0C04, 0x54).ages.join(',') === 'teen,elder' && decodeTtabFlags(0x3C003001, 0x54).ages.join(',') === '' && decodeTtabFlags(0x3C003001, 0x54).pets.join(',') === 'dogs,cats,elder big dogs,elder cats,adult small dogs,elder small dogs', brief({ use: oldAges(0x0C04), pets: decodeTtabFlags(0x3C003001, 0x54).pets }, 200));
   const nf = dataOf(await tool('get_object_actions', { guid: '0x12345678' }));
   check('unknown GUID -> clean error', nf.error && /No OBJD/.test(nf.error), brief(nf));
   const badg = dataOf(await tool('get_object_actions', { guid: 'zzz' }));

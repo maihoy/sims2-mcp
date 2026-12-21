@@ -24,7 +24,7 @@ const MOTIVE_MAP = {
 // does not say (on 2026-12-21 a co-player read "wrong age" in it and gave up on cribs and fridges).
 const PUSH_REFUSAL_REASONS = {
   '1': 'priority too low (current interaction has higher priority)',
-  '2': 'the game refused this interaction for this Sim on this object. Its test function said no (a Sim of the wrong age, an object in use or not ready), or the line is not a pie-menu line of its own: get_object_actions marks such lines "hidden"; their parent is pushed instead, usually with p0 = the chosen Sim (crib: 0 Put To Bed, fridge: 10 Baby Bottle)',
+  '2': 'the game refused this interaction for this Sim on this object. The usual causes: the Sim\'s stage of life is not among the line\'s "ages" (get_object_actions), its test function said no (the object is in use or not ready), or the line is a hidden, menu-internal one whose parent is pushed instead, usually with p0 = the chosen Sim (crib: 0 Put To Bed, fridge: 10 Baby Bottle)',
   '3': 'Sim interaction queue is full',
   '4': 'Sim sub-queue is full',
   '6': 'not allowed right now',

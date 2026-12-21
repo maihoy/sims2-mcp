@@ -31,7 +31,7 @@ catalog.warmUp();
 
 const SERVER_INFO = {
   name: 'sims2-mcp',
-  version: '0.3.5',
+  version: '0.3.6',
 };
 
 // The list of objects is a snapshot the game wrote when the lot was loaded or when somebody last asked for it.
@@ -95,7 +95,7 @@ const TOOLS = [
   },
   {
     name: 'get_object_actions',
-    description: 'Look up pie-menu interactions (action_id + English name) for an object or Sim from Sims 2 TTAB/TTAs tables (including PersonGlobals for Sims and semiGlobal fallback for CC objects). Provide either object_id (from list_objects) or guid (decimal or 0xHEX). The object list is refreshed when it is old, and once more if the object_id is still missing. Custom content counts before the game\'s own packages, as in the game (a default replacement wins; the pie menu may still come from the game\'s package). Lines with hidden: true are not pie-menu entries (a choice of a menu, an internal state, the target Sim\'s part): push their parent instead, usually with p0 = the chosen Sim. Comes with "hint"/"hints" for the things a model tends to misread: a puddle (Mop Up; the rest is for pets), a dish (Clean Up), a phone (Call opens a menu on the player\'s screen), a crib and a fridge (how to put a baby or toddler to bed and to feed it), a bed (no babies or toddlers).',
+    description: 'Look up pie-menu interactions (action_id + English name) for an object or Sim from Sims 2 TTAB/TTAs tables (including PersonGlobals for Sims and semiGlobal fallback for CC objects). Provide either object_id (from list_objects) or guid (decimal or 0xHEX). The object list is refreshed when it is old, and once more if the object_id is still missing. Custom content counts before the game\'s own packages, as in the game (a default replacement wins; the pie menu may still come from the game\'s package). Every line comes with ages (the stages of life it is flagged for: baby, toddler, child, teen, adult, elder) and, for the animals, pets: the game refuses a push for a Sim outside them. Lines with hidden: true are not pie-menu entries (a choice of a menu, an internal state, the target Sim\'s part): push their parent instead, usually with p0 = the chosen Sim. Comes with "hint"/"hints" for the things a model tends to misread: a puddle (Mop Up; the rest is for pets), a dish (Clean Up), a phone (Call opens a menu on the player\'s screen), a crib and a fridge (how to put a baby or toddler to bed and to feed it), a bed (no babies or toddlers).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -109,7 +109,7 @@ const TOOLS = [
   },
   {
     name: 'push_interaction',
-    description: 'Queue a pie-menu interaction for a Sim on a target object (runs safely inside the game script thread via Controller - LLM Bridge). Only works while the game is unpaused (a paused game can only be unpaused by the player). For Fridge food actions (Have a Snack / Have Meal / Serve Meal), pass p0 = object_id of a category-40 Food Menu item (from list_objects(category=40)). For a baby or toddler the older Sim is the one who acts: crib 0 "Put To Bed" with p0 = the child\'s Sim id, fridge 10 "Baby Bottle" (a toddler) or 4 "Feed Baby" (a baby) with p0 = the child\'s Sim id; a toddler cannot use a bed. Lines marked hidden in get_object_actions are refused by the game. With free will on, the game sometimes drops a queued interaction a few seconds later: check the Sim\'s queue afterwards, or switch free will off with set_global ("Free Will", 0).',
+    description: 'Queue a pie-menu interaction for a Sim on a target object (runs safely inside the game script thread via Controller - LLM Bridge). Only works while the game is unpaused (a paused game can only be unpaused by the player). Check the line\'s ages in get_object_actions first: the game refuses it for a Sim of another stage of life, and the error then says so. For Fridge food actions (Have a Snack / Have Meal / Serve Meal), pass p0 = object_id of a category-40 Food Menu item (from list_objects(category=40)). For a baby or toddler the older Sim is the one who acts: crib 0 "Put To Bed" with p0 = the child\'s Sim id, fridge 10 "Baby Bottle" (a toddler) or 4 "Feed Baby" (a baby) with p0 = the child\'s Sim id; a toddler cannot use a bed. Lines marked hidden in get_object_actions are not pie-menu entries. With free will on, the game sometimes drops a queued interaction a few seconds later: check the Sim\'s queue afterwards, or switch free will off with set_global ("Free Will", 0).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -288,6 +288,30 @@ function hintsFor(name, actions, info) {
     hints.push('Beds are for children and older: a baby or toddler cannot sleep here. A toddler is put to bed by an older Sim: crib, 0 "Put To Bed", p0 = the toddler\'s Sim id.');
   }
   return hints;
+}
+
+// What the flags of the line's pie-menu table say about this Sim: the stages of life and the animals the line is
+// flagged for (SimPE's reading of the flags, catalog.js). The game decides in the end; this only explains.
+// null when the object, its table or the line is not known, or the flags say nothing.
+async function flagNote(sim, objectId, actionId) {
+  if (!sim || (!sim.lifeStage && !sim.species)) return null;
+  // the snapshot as it is: a note must never add a command to the game (one in flight could outlive the server)
+  const now = await objectsNow('never');
+  const lotObj = now.data ? (now.data.objects || []).find(o => o.id === objectId) : null;
+  if (!lotObj) return null;
+  let info;
+  if (lotObj.isPerson) info = catalog.lookupPersonActions();
+  else if (catalog.index && lotObj.guid !== undefined && lotObj.guid !== null) info = await catalog.lookup(lotObj.guid, true); // never waits for the index to be built
+  if (!info || !info.found) return null;
+  const action = (info.actions || []).find(a => a.action_id === actionId);
+  if (!action || !Array.isArray(action.ages)) return null;
+  const flaggedFor = action.ages.length
+    ? action.ages.join(', ') + (action.pets ? ' and ' + action.pets.join(', ') : '')
+    : (action.pets ? action.pets.join(', ') + ' only' : null);
+  if (!flaggedFor) return null;
+  const who = sim.species ? `a pet (species ${sim.species})` : `${/^[aeiou]/i.test(sim.lifeStage) ? 'an' : 'a'} ${sim.lifeStage}`;
+  const offered = sim.species ? Boolean(action.pets && action.pets.length) : action.ages.includes(sim.lifeStage);
+  return { offered, text: `${sim.name} is ${who}, and ${actionId} "${String(action.name).trim()}" is flagged for ${flaggedFor}` };
 }
 
 function assertControllableSim(simId) {
@@ -547,8 +571,14 @@ async function handleTool(name, args = {}) {
         ? `Push|${sim_id}|${object_id}|${action_id}|${p0}|${p1}|${p2}|${p3}`
         : `Push|${sim_id}|${object_id}|${action_id}`;
       const res = await bridge.sendGameThreadCmd(cmd, 25);
-      if (!res.ok) return errText(res.reason || res.error || 'Push failed', res);
-      return okJson({ ok: true, command: cmd, result: res.raw });
+      // what the flags of the line say about this Sim: they explain a refusal (and label a surprising success)
+      const flags = (res.ok || (res.refused && res.primitiveResult === 2))
+        ? await flagNote((bridge.getState().sims || []).find(s => s.id === sim_id), object_id, action_id)
+        : null;
+      if (!res.ok) {
+        return errText(flags && !flags.offered ? `${res.reason || 'Push failed'}. Here: ${flags.text} - the pie menu does not offer this line to that Sim.` : (res.reason || res.error || 'Push failed'), res);
+      }
+      return okJson({ ok: true, command: cmd, result: res.raw, ...(flags && !flags.offered ? { note: `Queued, although ${flags.text}: the pie menu does not offer this line to that Sim.` } : {}) });
     }
 
     case 'cancel_interaction': {

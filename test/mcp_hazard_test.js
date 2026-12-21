@@ -186,6 +186,14 @@ console.log('=== A. leftovers from an earlier session are thrown away, not sent 
   check('refresh: true -> asked for in any case', !isErr(lo4) && lo4Data.refreshed === true && game.ran.some(a => a.command === 'Objects'), brief({ refreshed: lo4Data.refreshed, ageSeconds: lo4Data.ageSeconds }, 120));
   const ga = await tool('get_object_actions', { object_id: Math.max(0, ...(new BridgeClient(tmp).getObjects().objects || []).map(o => o.id)) + 100000 });
   check('get_object_actions for an id that is not on the lot -> clean error, after one refresh', isErr(ga) && /not on the lot/.test(text(ga)) && /refreshed from the game to be sure/.test(text(ga)), brief(text(ga), 170));
+  // what the flags of a line say about the Sim (SimPE's reading of the TTAB flags): a push the pie menu would not
+  // offer to that Sim is queued all the same - the pretend game says yes - and the answer says so
+  writeState(false, 0);
+  const notFor = { baby: 139, toddler: 139, child: 97, teen: 114, adult: 256, elder: 256 }[simC.lifeStage];
+  if (notFor) {
+    const odd = await tool('push_interaction', { sim_id: SIM, object_id: SIM, action_id: notFor });
+    check('a push the pie menu does not offer to this Sim (by the flags of the line) is answered with a note that says so', !isErr(odd) && /"note": "Queued, although/.test(text(odd)) && /flagged for/.test(text(odd)) && new RegExp('Push\\|' + SIM + '\\|' + SIM + '\\|' + notFor + '\\b').test(text(odd)), brief(text(odd), 320));
+  } else check('a push the pie menu does not offer to this Sim -> a note (skipped: the stage of life of the Sim is not known)', true, `skipped (lifeStage ${simC.lifeStage})`);
   game.stop(); game = null;
 
   console.log('=== E. the game stops answering half-way: the command is taken back after the timeout ===');
