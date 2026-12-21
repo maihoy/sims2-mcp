@@ -7,7 +7,8 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 
-const [mcpDir, liveBridge, work] = process.argv.slice(2);
+// as on the command line they may be relative ("mcp"): every require and spawn below needs absolute paths
+const [mcpDir, liveBridge, work] = process.argv.slice(2).map(p => p && path.resolve(p));
 if (!mcpDir || !liveBridge || !work) { console.log('usage: node mcp_smoke.js <mcpDir> <liveBridgeDir> <workDir>'); process.exit(1); }
 for (const f of ['state.txt', 'objects.txt']) if (!fs.existsSync(path.join(liveBridge, f))) { console.log(`${f} is missing in ${liveBridge}: start the game on a lot once.`); process.exit(2); }
 
@@ -152,6 +153,35 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   check('get_object_actions by GUID (fridge)', byGuid.actions && byGuid.actions.length > 0 && byGuid.name === 'Fridge - Worn', byGuid.error ? brief(byGuid) : `${byGuid.actions.length} actions from ${byGuid.source}`);
   const dbg = dataOf(await tool('get_object_actions', { guid: '0x6E97B880', include_debug: true }));
   check('include_debug only adds debug lines', byGuid.actions && dbg.actions.length >= byGuid.actions.length && byGuid.actions.every(a => !a.debug_only));
+
+  // babies and toddlers (a co-player lost a session to this on 2026-12-21): the stage of life of every Sim, and
+  // the menus that mislead - a crib has no Sleep, a fridge's "Get Bottle" is not a pie-menu line, a bed is not
+  // for toddlers, and "Toss In Air" 460 belongs to the pets
+  const { LIFE_STAGES } = require(path.join(mcpDir, 'bridge_client.js'));
+  check('every Sim comes with lifeStage, read from the game\'s Person Age code', st.sims.length > 0 && st.sims.every(s => s.lifeStage === (LIFE_STAGES[s.age] || null)), st.sims.map(s => `${s.name.split(' ')[0]}: age ${s.age} -> ${s.lifeStage}`).join('; '));
+  if (gameRoot) {
+    const { readPackage, getBody, close } = require(path.join(toolsDir, 'dbpf.js'));
+    const T = require(path.join(toolsDir, 'ts2.js'));
+    let table = null;
+    for (const f of gamePackages(gameRoot).reverse()) {		// the newest pack first, as the game reads them
+      let pk; try { pk = readPackage(f); } catch (err) { continue; }
+      try { const r = pk.res.find(x => x.type === 0x42434F4E && x.group === 0x7FD46CD0 && x.inst === 0x0110); if (r) { table = T.decBCON(getBody(pk, r).data); break; } } finally { close(pk); }
+    }
+    check('the lifeStage codes are the game\'s own table "Person Ages"', Boolean(table) && table.values.length === Object.keys(LIFE_STAGES).length && table.values.every(v => LIFE_STAGES[v]), table ? `${table.name}: ${table.values.join(', ')} -> ${table.values.map(v => LIFE_STAGES[v]).join(', ')}` : 'table not found in the game packages');
+  }
+  const lineOf = (res, id) => (res.actions || []).find(a => a.action_id === id);
+  const crib = dataOf(await tool('get_object_actions', { guid: '0x7A03BDEF' }));
+  check('a crib (Crib - Cheap): no Sleep, the menu-internal lines marked hidden, the hint tells how to put a child to bed', /Crib/.test(crib.name || '') && lineOf(crib, 0) && /Put To Bed/.test(lineOf(crib, 0).name) && lineOf(crib, 0).hidden !== true && lineOf(crib, 2) && lineOf(crib, 2).hidden !== true && [1, 3, 4, 9].every(id => lineOf(crib, id) && lineOf(crib, id).hidden === true) && !(crib.actions || []).some(a => /^Sleep$/i.test(a.name)) && /Put To Bed/.test(crib.hint || '') && /p0/.test(crib.hint || ''), brief({ name: crib.name, semiGlobal: crib.semiGlobal, lines: (crib.actions || []).map(a => `${a.action_id}=${a.name.trim()}${a.hidden ? ' [hidden]' : ''}`) }, 260));
+  const bottle = dataOf(await tool('get_object_actions', { guid: '0x74895256' }));
+  check('a fridge: feeding a child is 10 "Baby Bottle" / 4 "Feed Baby", and 15/16 are their hidden parts', /Fridge/.test(bottle.name || '') && lineOf(bottle, 10) && /Baby Bottle/.test(lineOf(bottle, 10).name) && lineOf(bottle, 10).hidden !== true && lineOf(bottle, 4) && lineOf(bottle, 4).hidden !== true && [15, 16].every(id => lineOf(bottle, id) && lineOf(bottle, id).hidden === true) && /Baby Bottle/.test(bottle.hint || '') && /Food Menu/.test(bottle.hint || ''), brief({ name: bottle.name, lines: [4, 10, 15, 16].map(id => { const a = lineOf(bottle, id); return a ? `${id}=${a.name.trim()}${a.hidden ? ' [hidden]' : ''}` : `${id}=?`; }) }, 200));
+  const bed = dataOf(await tool('get_object_actions', { guid: '0x9BACC04F' }));
+  check('a bed: the hint says that babies and toddlers cannot use it', /Bed/.test(bed.name || '') && /children and older/.test(bed.hint || '') && Array.isArray(bed.hints) && bed.hints.some(h => /crib/.test(h)), brief({ hint: bed.hint, hints: bed.hints }, 260));
+  if (person) {
+    const care = dataOf(await tool('get_object_actions', { object_id: person.id, include_debug: true, query: 'Toss In Air|Teach To|Cuddle With|Change Diaper|Peek' }));
+    check('a Sim: the care for babies and toddlers, and the hint that tells the pets\' lines from the care', [97, 124, 128, 129, 460, 461].every(id => lineOf(care, id)) && lineOf(care, 124).debug_only === true && lineOf(care, 460).debug_only !== true && /pets/.test(care.hint || '') && /fridge/.test(care.hint || '') && /crib/.test(care.hint || ''), brief(care.actions.map(a => `${a.action_id}=${a.name.trim()}${a.debug_only ? ' [*]' : ''}`), 240));
+    const carePlain = dataOf(await tool('get_object_actions', { object_id: person.id, query: 'Toss In Air|Teach To' }));
+    check('...the starred care lines (*Teach To Walk, *Toss In Air) only with include_debug', carePlain.actions.length === 1 && carePlain.actions[0].action_id === 460, brief(carePlain.actions.map(a => `${a.action_id}=${a.name.trim()}`)));
+  }
   const nf = dataOf(await tool('get_object_actions', { guid: '0x12345678' }));
   check('unknown GUID -> clean error', nf.error && /No OBJD/.test(nf.error), brief(nf));
   const badg = dataOf(await tool('get_object_actions', { guid: 'zzz' }));

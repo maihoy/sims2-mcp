@@ -95,12 +95,12 @@ A prompt to start a co-player session:
 
 | Tool | What it does |
 |---|---|
-| `get_game_state` | Clock, speed, pause, free will, family funds, lot type, `lotHealth` (fires, broken objects, dirty plumbing, dirty dishes and spoiled food, puddles, weeds, roaches, bills, clutter, food in fridges, vehicles), every Sim (role, needs, skills, personality, aspiration, 10 hobbies, 18 interests, current interaction, queue) and relationships. |
+| `get_game_state` | Clock, speed, pause, free will, family funds, lot type, `lotHealth` (fires, broken objects, dirty plumbing, dirty dishes and spoiled food, puddles, weeds, roaches, bills, clutter, food in fridges, vehicles), every Sim (role, `lifeStage` — baby, toddler, child, teen, adult or elder; `age` is the game's code for it, not a number of days —, needs, skills, personality, aspiration, 10 hobbies, 18 interests, current interaction, queue) and relationships. |
 | `get_sim_wants` | Live wants, fears, locked wants and the lifetime want of each household Sim, in English and in the game's language. Needs `read_wants.exe` (step 3 of the install). |
 | `get_sim_memories` | The memories of Sims: what happened, with whom, whether it was good or bad, and when — in English and in the game's language. By default live from the running game for the Sims it has loaded (with the moment they were read), and the last save with dates for the others. The live part needs `read_wants.exe` (step 3 of the install). |
 | `list_objects` | Objects of the lot with condition fields; filters by name, room, category, broken or dirty. The list is a snapshot; one older than 15 seconds is asked for again from the game by itself (`refreshed: true`), `refresh: false` reads it as it is. |
-| `get_object_actions` | Pie-menu interactions of an object or a Sim: the `action_id` to queue and its name, read from the game's files and from Downloads, custom content first, as the game does. |
-| `push_interaction` | Queues an interaction for a Sim. Works while the game runs unpaused. |
+| `get_object_actions` | Pie-menu interactions of an object or a Sim: the `action_id` to queue and its name, read from the game's files and from Downloads, custom content first, as the game does. Lines with `hidden: true` are not pie-menu entries but the internal parts of an interaction (a menu's choice, a state): their parent is queued instead, usually with `p0` = the chosen Sim. Comes with hints for what is easy to misread: a crib, a fridge and a bed where a baby or toddler is concerned, a puddle, a phone. |
+| `push_interaction` | Queues an interaction for a Sim. Works while the game runs unpaused. For a baby or toddler the older Sim is the one who acts, with `p0` = the child's Sim id: on a crib `0` Put To Bed, on a fridge `10` Baby Bottle (a toddler) or `4` Feed Baby (a baby). |
 | `cancel_interaction` | Cancels a waiting interaction of a Sim's queue. |
 | `cancel_current_interaction` | Stops an endless current interaction (sleeping, reading, swinging). |
 | `set_motive` | Sets one need from −100 to 100. |
@@ -125,7 +125,9 @@ A prompt to start a co-player session:
 | Homework | `2` Do Homework |
 | Food delivery | `0` Put Away |
 | Another Sim | `29` Greet, `139` Talk…/Chat, `533` Talk…/About Hobby, `127` Entertain…/Joke, `150` Play…/Tickle, `91` Hug…/Friendly, `56` Hug…/Romantic |
-| Baby or toddler (target the child) | `97` Change Diaper, `89` Feed Baby, `79` Cuddle Baby, `88` Snuggle, `460` Toss In Air |
+| Baby or toddler | An older Sim does everything, with `p0` = the child's Sim id where it is given: on the child `97` Change Diaper, `88` Snuggle, `79` Cuddle Baby, `171` Play With Baby; on the crib `0` Put To Bed, `2` Get Sleeper Out; on the fridge `10` Baby Bottle (a toddler), `4` Feed Baby (a baby). `460` Toss In Air is the pets' line, and a toddler cannot use a bed. |
+
+The crib and fridge lines for a child were read from the game's own tables and scripts and are to be tried in play at the first toddler; the rest were tried in the game.
 
 Ids of objects and Sims change when another lot is loaded; read them again with `list_objects` and `get_game_state`.
 

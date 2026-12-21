@@ -19,8 +19,13 @@ const OBJD = 0x4F424A44;
 const TTAB = 0x54544142;
 const TTAS = 0x54544173;
 const GLOB = 0x474C4F42;
+const BHAV = 0x42484156;
 const PERSON_GLOBALS_GROUP = 0x7F01EC29;
 const PERSON_GLOBALS_TTAB = 0x81;
+// The global function "Hide Menu" (it sets the Sim's "hide interaction" flag and returns true). A pie-menu line
+// whose test function it is never appears in a pie menu: it is a choice of a menu (the player's pick is pushed
+// with p0 = the chosen Sim), an internal state, or the target Sim's part of an interaction.
+const HIDE_MENU = 0x109;
 
 function ts2GroupHash(name) {
   let crc = 0xB704CE;
@@ -59,9 +64,25 @@ class ActionCatalog {
     this.index = null; // built once per server: where every definition, TTAB, TTAs and GLOB was read last
     this._indexPromise = null;
     this._files = null;
+    this._ownBhav = Object.create(null); // "<file>|<group>|<inst>" -> whether the group of a table has a BHAV of its own with that number
   }
 
-  _extractActions(ttabBody, ttasBody) {
+  // A number below 0x1000 in a table's test column is a global function, unless the table's own group defines
+  // a BHAV with that number (which a custom object may). pkOrRec: an open package, or the index record of a table.
+  _testIsGlobal(pkOrRec, group, inst) {
+    if (pkOrRec && pkOrRec.res) return !pkOrRec.res.some(x => x.type === BHAV && x.group === group && x.inst === inst);
+    const key = `${pkOrRec.file}|${group}|${inst}`;
+    if (!(key in this._ownBhav)) {
+      let has = null, pk;
+      try { pk = readPackage(pkOrRec.file); } catch { pk = null; }
+      if (pk) { try { has = pk.res.some(x => x.type === BHAV && x.group === group && x.inst === inst); } finally { close(pk); } }
+      this._ownBhav[key] = has;
+    }
+    return this._ownBhav[key] !== true;
+  }
+
+  // hideMenuTest: whether a test function equal to HIDE_MENU in this table is the global "Hide Menu"
+  _extractActions(ttabBody, ttasBody, hideMenuTest) {
     const parsed = parseTTAB(ttabBody);
     const english = {};
     T.readTextList(ttasBody, 64).strings.forEach((s, i) => {
@@ -84,6 +105,7 @@ class ActionCatalog {
         autonomy: l.autonomy,
         flags: `0x${l.flags.toString(16).toUpperCase()}`,
         debug_only: Boolean(l.flags & 0x80) || text.startsWith('*'),
+        ...(hideMenuTest && l.test === HIDE_MENU ? { hidden: true } : {}),
       });
     }
     return actions;
@@ -105,8 +127,8 @@ class ActionCatalog {
           ttabInstance: `0x${PERSON_GLOBALS_TTAB.toString(16).toUpperCase()}`,
           semiGlobal: 'PersonGlobals',
           source: this._label(f),
-          actions: this._extractActions(getBody(pk, tb).data, getBody(pk, ta).data),
-          hint: 'Social interactions pushed directly onto a target Sim ID (e.g. Talk.../Chat = 139, Entertain.../Joke = 127, Hug.../Friendly = 91, Hug.../Romantic = 56, Greet = 29). Baby/Toddler care directly on baby ID: Change Diaper = 97, Feed Baby = 89, Cuddle Baby = 79, Snuggle = 88, Toss In Air = 460.',
+          actions: this._extractActions(getBody(pk, tb).data, getBody(pk, ta).data, this._testIsGlobal(pk, PERSON_GLOBALS_GROUP, HIDE_MENU)),
+          hint: 'Social interactions go with object_id = the target Sim\'s id (Talk.../Chat = 139, Entertain.../Joke = 127, Hug.../Friendly = 91, Hug.../Romantic = 56, Greet = 29). A baby or toddler is the target of an older Sim: Change Diaper = 97, Snuggle = 88, Cuddle Baby = 79, Play With Baby = 171, Play.../Peek-A-Boo = 567. With include_debug = true come the lines Maxis stars although they are ordinary care: *Toss In Air = 124, *Teach To Walk = 128, *Teach To Talk = 129, *Carry Youngster = 189. 460 Toss In Air and 461 Cuddle With Toddler are the pets\' lines, and lines marked "hidden" are internal parts of interactions, not pie-menu entries: to feed a baby or toddler use the fridge (10 Baby Bottle, p0 = the child\'s Sim id), to put it to bed the crib (0 Put To Bed, p0 = the child\'s Sim id).',
         };
         return this.personCache;
       } finally {
@@ -128,7 +150,7 @@ class ActionCatalog {
         if (ownTb) {
           const ownTa = pk.res.find(x => x.type === TTAS && x.group === sgGroup && x.inst === ownTb.inst);
           if (ownTa) {
-            return { group: hex8(sgGroup), ttabInstance: `0x${ownTb.inst.toString(16).toUpperCase()}`, source: srcTag, actions: this._extractActions(getBody(pk, ownTb).data, getBody(pk, ownTa).data) };
+            return { group: hex8(sgGroup), ttabInstance: `0x${ownTb.inst.toString(16).toUpperCase()}`, source: srcTag, actions: this._extractActions(getBody(pk, ownTb).data, getBody(pk, ownTa).data, this._testIsGlobal(pk, sgGroup, HIDE_MENU)) };
           }
         }
         for (const gl of pk.res) {
@@ -140,7 +162,7 @@ class ActionCatalog {
           if (!tb) continue;
           const ta = pk.res.find(x => x.type === TTAS && x.group === gl.group && x.inst === tb.inst);
           if (!ta) continue;
-          return { group: hex8(gl.group), ttabInstance: `0x${tb.inst.toString(16).toUpperCase()}`, source: srcTag, actions: this._extractActions(getBody(pk, tb).data, getBody(pk, ta).data) };
+          return { group: hex8(gl.group), ttabInstance: `0x${tb.inst.toString(16).toUpperCase()}`, source: srcTag, actions: this._extractActions(getBody(pk, tb).data, getBody(pk, ta).data, this._testIsGlobal(pk, gl.group, HIDE_MENU)) };
         }
       } catch {
         continue;
@@ -286,25 +308,43 @@ class ActionCatalog {
       if (sg) {
         result.actions = sg.actions;
         result.note = `Inherited TTAB ${sg.ttabInstance} from semi-global "${semiGlobal}" (${sg.source}, group ${sg.group}).`;
+        const familyHint = this._familyHint(semiGlobal);
+        if (familyHint) result.hint = familyHint;
       } else {
         result.note = `Object definition found, but ${!tb ? 'TTAB' : 'TTAs'} 0x${ttabInst.toString(16).toUpperCase()} is missing in group ${hex8(rec.group)} (may inherit semi-global interactions).`;
       }
       return result;
     }
 
-    result.actions = this._extractActions(tb, ta);
+    result.actions = this._extractActions(tb, ta, this._testIsGlobal(tbRec, rec.group, HIDE_MENU));
     const foreign = [...new Set([tbRec.file, taRec.file])].filter(f => f !== rec.file);
     if (foreign.length) {
       result.menuSource = foreign.map(f => this._label(f)).join(', ');
       result.note = `The definition comes from ${result.source}, its pie menu (TTAB/TTAs) from ${result.menuSource}: the package brings no menu of its own, as a default replacement often does.`;
     }
 
-    if (semiGlobal && /fridge/i.test(semiGlobal)) {
-      result.hint = 'Fridge food interactions (0=Have a Snack, 2=Have Meal, 3=Serve Meal) require p0 = object_id of a hidden Food Menu object (category 40). Use list_objects(category=40) for real meals (e.g. Cereal, Omelette, Pancakes, Chef Salad, Grilled Cheese, Lunch Meat Sandwich, Mac & Cheese, Spaghetti, Salmon).';
-    } else if (semiGlobal && /foodcontainer/i.test(semiGlobal)) {
-      result.hint = 'FoodContainer Dynamic Menu: action_id 0 = Resume Cooking, action_id 1 = Clean Up w/o Dish; both require p0 = object_id of the Food object inside the container (same location).';
-    }
+    const familyHint = this._familyHint(semiGlobal);
+    if (familyHint) result.hint = familyHint;
     return result;
+  }
+
+  // What a model misread in play (2026-12-21) about the object families whose menu is a semi-global: the
+  // numbers were read from the game's own tables and their BHAVs (NOTES.md, "Малыши и кроватки").
+  _familyHint(semiGlobal) {
+    if (!semiGlobal) return null;
+    if (/fridge/i.test(semiGlobal)) {
+      return 'Fridge food interactions (0=Have a Snack, 2=Have Meal, 3=Serve Meal) require p0 = object_id of a hidden Food Menu object (category 40). Use list_objects(category=40) for real meals (e.g. Cereal, Omelette, Pancakes, Chef Salad, Grilled Cheese, Lunch Meat Sandwich, Mac & Cheese, Spaghetti, Salmon). To feed a child with a bottle an older Sim uses 10 "Baby Bottle" with p0 = the toddler\'s Sim id, or 4 "Feed Baby" with p0 = the baby\'s Sim id (the game offers them when the child is hungry); 15 "Get Bottle" and 16 "Feed Baby" are their hidden, menu-internal parts.';
+    }
+    if (/foodcontainer/i.test(semiGlobal)) {
+      return 'FoodContainer Dynamic Menu: action_id 0 = Resume Cooking, action_id 1 = Clean Up w/o Dish; both require p0 = object_id of the Food object inside the container (same location).';
+    }
+    if (/^crib/i.test(semiGlobal)) {
+      return 'A crib is used by an older Sim (a teen or an adult) with object_id = the crib: 0 "Put To Bed" with p0 = the baby\'s or toddler\'s Sim id puts the child in (the crib must be empty; the game offers it when the child is tired, Energy <= -50), 2 "Get Sleeper Out" takes the child out and 7 "Tuck In..." tucks in the child sleeping there (both without p0). There is no Sleep here, and a baby or toddler never sleeps in a bed. The lines marked hidden (Put In Crib, Be Put To Bed, In Crib, Let Sleeper Out 9) are the internal parts of these interactions, not pie-menu entries: the game refused them when they were pushed on 2026-12-21. "Test Cancel Interaction" (5) and "Be Tested" (6) have no test function at all: they are the game\'s own service lines, not Sleep.';
+    }
+    if (/^bed/i.test(semiGlobal)) {
+      return 'Beds are for children and older: a baby or toddler cannot Sleep or Relax here (a toddler sleeps in a crib, put to bed by an older Sim). 0 and 5 are both "Sleep".';
+    }
+    return null;
   }
 
   // The object the game uses for a GUID: custom content before the game's own packages, the file read last

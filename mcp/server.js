@@ -31,7 +31,7 @@ catalog.warmUp();
 
 const SERVER_INFO = {
   name: 'sims2-mcp',
-  version: '0.3.4',
+  version: '0.3.5',
 };
 
 // The list of objects is a snapshot the game wrote when the lot was loaded or when somebody last asked for it.
@@ -42,7 +42,7 @@ const OBJECTS_MAX_AGE_MS = 15000;
 const TOOLS = [
   {
     name: 'get_game_state',
-    description: 'Read live state of the currently loaded Sims 2 lot: clock, speed, pause/free-will status, active family & funds, lotHealth (fires, broken objects, dirty plumbing/appliances, dirty dishes/spoiled food, puddles, weeds, roaches, bills, clutter, fridge food units, vehicles), every Sim (id, name, age, location, motives, skills, personality, current interaction, queue), and relationships. The state is refreshed every 3 seconds of real time whatever the game speed is, so the faster the game runs the more often it has to be read: a lot can happen between two calls.',
+    description: 'Read live state of the currently loaded Sims 2 lot: clock, speed, pause/free-will status, active family & funds, lotHealth (fires, broken objects, dirty plumbing/appliances, dirty dishes/spoiled food, puddles, weeds, roaches, bills, clutter, fridge food units, vehicles), every Sim (id, name, lifeStage, location, motives, skills, personality, current interaction, queue), and relationships. lifeStage is the stage of life (baby, toddler, child, teen, adult, elder); age is the game\'s code for it (1, 2, 3, 16, 19, 51), not a number of days. The state is refreshed every 3 seconds of real time whatever the game speed is, so the faster the game runs the more often it has to be read: a lot can happen between two calls.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -95,7 +95,7 @@ const TOOLS = [
   },
   {
     name: 'get_object_actions',
-    description: 'Look up pie-menu interactions (action_id + English name) for an object or Sim from Sims 2 TTAB/TTAs tables (including PersonGlobals for Sims and semiGlobal fallback for CC objects). Provide either object_id (from list_objects) or guid (decimal or 0xHEX). The object list is refreshed when it is old, and once more if the object_id is still missing. Custom content counts before the game\'s own packages, as in the game (a default replacement wins; the pie menu may still come from the game\'s package). Comes with "hints" for the things a model tends to misread: a puddle (Mop Up; the rest is for pets), a dish (Clean Up), a phone (Call opens a menu on the player\'s screen).',
+    description: 'Look up pie-menu interactions (action_id + English name) for an object or Sim from Sims 2 TTAB/TTAs tables (including PersonGlobals for Sims and semiGlobal fallback for CC objects). Provide either object_id (from list_objects) or guid (decimal or 0xHEX). The object list is refreshed when it is old, and once more if the object_id is still missing. Custom content counts before the game\'s own packages, as in the game (a default replacement wins; the pie menu may still come from the game\'s package). Lines with hidden: true are not pie-menu entries (a choice of a menu, an internal state, the target Sim\'s part): push their parent instead, usually with p0 = the chosen Sim. Comes with "hint"/"hints" for the things a model tends to misread: a puddle (Mop Up; the rest is for pets), a dish (Clean Up), a phone (Call opens a menu on the player\'s screen), a crib and a fridge (how to put a baby or toddler to bed and to feed it), a bed (no babies or toddlers).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -109,14 +109,14 @@ const TOOLS = [
   },
   {
     name: 'push_interaction',
-    description: 'Queue a pie-menu interaction for a Sim on a target object (runs safely inside the game script thread via Controller - LLM Bridge). Only works while the game is unpaused (a paused game can only be unpaused by the player). For Fridge food actions (Have a Snack / Have Meal / Serve Meal), pass p0 = object_id of a category-40 Food Menu item (from list_objects(category=40)). With free will on, the game sometimes drops a queued interaction a few seconds later: check the Sim\'s queue afterwards, or switch free will off with set_global ("Free Will", 0).',
+    description: 'Queue a pie-menu interaction for a Sim on a target object (runs safely inside the game script thread via Controller - LLM Bridge). Only works while the game is unpaused (a paused game can only be unpaused by the player). For Fridge food actions (Have a Snack / Have Meal / Serve Meal), pass p0 = object_id of a category-40 Food Menu item (from list_objects(category=40)). For a baby or toddler the older Sim is the one who acts: crib 0 "Put To Bed" with p0 = the child\'s Sim id, fridge 10 "Baby Bottle" (a toddler) or 4 "Feed Baby" (a baby) with p0 = the child\'s Sim id; a toddler cannot use a bed. Lines marked hidden in get_object_actions are refused by the game. With free will on, the game sometimes drops a queued interaction a few seconds later: check the Sim\'s queue afterwards, or switch free will off with set_global ("Free Will", 0).',
     inputSchema: {
       type: 'object',
       properties: {
         sim_id: { type: 'integer', description: 'Sim object ID (from get_game_state).' },
         object_id: { type: 'integer', description: 'Target object ID (from list_objects).' },
         action_id: { type: 'integer', description: 'Interaction stringIndex from get_object_actions (e.g. 0 for Toilet "Use" or Fridge "Have a Snack").' },
-        p0: { type: 'integer', description: 'Optional BHAV Param 0 (e.g. Food Menu object ID for Fridge submenu actions). Default 0.' },
+        p0: { type: 'integer', description: 'Optional BHAV Param 0: a Food Menu object ID for Fridge meals, the child\'s Sim ID for crib "Put To Bed" and fridge "Baby Bottle"/"Feed Baby". Default 0.' },
         p1: { type: 'integer', description: 'Optional BHAV Param 1. Default 0.' },
         p2: { type: 'integer', description: 'Optional BHAV Param 2. Default 0.' },
         p3: { type: 'integer', description: 'Optional BHAV Param 3. Default 0.' },
@@ -269,7 +269,8 @@ function kindOf(name) {
   if (/^Newspaper/i.test(n)) return 'newspaper';
   if (/^Phone/i.test(n)) return 'phone';
   if (/^Fridge/i.test(n)) return 'fridge';
-  if (/^Bed/i.test(n)) return 'bed';
+  // Maxis names them "Bed - ...", custom content often "... - Bed - ..." (a controller may be "... - Bed Socials")
+  if (/^Bed - | - Bed - /i.test(n)) return 'bed';
   if (/^Trash/i.test(n)) return 'trash';
   if (/^Bookcase/i.test(n)) return 'bookcase';
   return undefined;
@@ -282,7 +283,10 @@ function hintsFor(name, actions, info) {
   if (/^Puddle/i.test(n)) hints.push('A puddle: a Sim removes it with Mop Up; the other entries (splash, lick, roll) are for pets and witches.');
   if (kindOf(n) === 'dish') hints.push('Food or a dish: Clean Up makes a Sim take it away or wash it; Put Away Leftovers puts it into the fridge; Eat and Lick Clean are also there for pets.');
   if (/^Phone/i.test(n)) hints.push('Call opens the menu of calls on the player\'s screen, and the player picks whom to call: a particular Sim cannot be called or invited through the bridge.');
-  if (/^Bed/i.test(n) && actions.some(a => /sleep/i.test(a.name))) hints.push('A double bed has several parts with different ids; any part with Sleep in its menu will do.');
+  if (kindOf(n) === 'bed') {
+    if (actions.some(a => /sleep/i.test(a.name))) hints.push('A double bed has several parts with different ids; any part with Sleep in its menu will do.');
+    hints.push('Beds are for children and older: a baby or toddler cannot sleep here. A toddler is put to bed by an older Sim: crib, 0 "Put To Bed", p0 = the toddler\'s Sim id.');
+  }
   return hints;
 }
 

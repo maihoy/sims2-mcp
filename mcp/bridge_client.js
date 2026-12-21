@@ -19,13 +19,21 @@ const MOTIVE_MAP = {
   fun: 15,
 };
 
+// What the game answers when it did not queue a pushed interaction (primitive result of the controller's Push
+// Interaction). Code 2 is the game's "no" to this Sim on this object; which of the causes it was, the answer
+// does not say (on 2026-12-21 a co-player read "wrong age" in it and gave up on cribs and fridges).
 const PUSH_REFUSAL_REASONS = {
   '1': 'priority too low (current interaction has higher priority)',
-  '2': 'interaction test BHAV returned false (object unavailable, wrong age, or missing submenu param)',
+  '2': 'the game refused this interaction for this Sim on this object. Its test function said no (a Sim of the wrong age, an object in use or not ready), or the line is not a pie-menu line of its own: get_object_actions marks such lines "hidden"; their parent is pushed instead, usually with p0 = the chosen Sim (crib: 0 Put To Bed, fridge: 10 Baby Bottle)',
   '3': 'Sim interaction queue is full',
   '4': 'Sim sub-queue is full',
   '6': 'not allowed right now',
 };
+
+// The value of "Person Age" for each stage of life: the global table "Person Ages" (0x0110) of the game, with
+// which the game's own functions "Age - Am I a Baby?" ... "Age - Am I an Elder?" compare it (read from the
+// game's packages on 2026-12-21). It is a code, not a number of days; a young adult carries the adult's code.
+const LIFE_STAGES = { 1: 'baby', 2: 'toddler', 3: 'child', 16: 'teen', 19: 'adult', 51: 'elder' };
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -269,6 +277,8 @@ class BridgeClient {
           unselectable,
           npcType,
           age: parseNum(kv['Person Age']),
+          // "Person Age" is the code of the stage of life (LIFE_STAGES), not a number of days
+          lifeStage: LIFE_STAGES[parseNum(kv['Person Age'])] || null,
           ageDaysLeft: parseNum(kv['Age Days Left']),
           gender: parseNum(kv['Gender(0=male/1=female)']) === 1 ? 'female' : 'male',
           species: parseNum(kv['Species']),
@@ -573,4 +583,4 @@ class BridgeClient {
   }
 }
 
-module.exports = { BridgeClient, MOTIVE_MAP, stampCommand, unstampCommand };
+module.exports = { BridgeClient, MOTIVE_MAP, LIFE_STAGES, stampCommand, unstampCommand };

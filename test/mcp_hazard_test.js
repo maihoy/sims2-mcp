@@ -9,7 +9,8 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { fakeGame } = require('./fakegame');
 
-const [mcpDir, liveBridge, work] = process.argv.slice(2);
+// as on the command line they may be relative ("mcp"): every require and spawn below needs absolute paths
+const [mcpDir, liveBridge, work] = process.argv.slice(2).map(p => p && path.resolve(p));
 if (!mcpDir || !liveBridge || !work) { console.log('usage: node mcp_hazard_test.js <mcpDir> <liveBridgeDir> <workDir>'); process.exit(1); }
 const { BridgeClient } = require(path.join(mcpDir, 'bridge_client'));
 
@@ -246,9 +247,11 @@ console.log('=== A. leftovers from an earlier session are thrown away, not sent 
   // a server that meets such a refusal reports it as an error, never as "ok"
   start();
   const staleErr = await tool('show_notification', { text: 'too late' });
-  check('a refusal because of age is an error for the tool', isErr(staleErr) && /Refused by the game: the command was 600 s old/.test(text(staleErr)), brief(text(staleErr), 170));
+  // the stamp is in whole seconds and the pretend game's clock is real time + 600 s: the age it reports is 600 give or take a second
+  const staleText = /Refused by the game: the command was (59\d|60\d) s old/;
+  check('a refusal because of age is an error for the tool', isErr(staleErr) && staleText.test(text(staleErr)), brief(text(staleErr), 170));
   const stalePush = await tool('push_interaction', { sim_id: SIM, object_id: OBJ, action_id: 0 });
-  check('... for the game thread too', isErr(stalePush) && /Refused by the game: the command was 600 s old/.test(text(stalePush)), brief(text(stalePush), 170));
+  check('... for the game thread too', isErr(stalePush) && staleText.test(text(stalePush)), brief(text(stalePush), 170));
   gameOn({ clockOffset: 0 });
   const fresh = await tool('show_notification', { text: 'fresh' });
   check('with the clocks together again the same command goes through', !isErr(fresh) && /pong/.test(text(fresh)), brief(text(fresh), 100));
