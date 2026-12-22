@@ -29,21 +29,42 @@ const SIM_GUID_OFFSET = 476;
 const LANG_EN = 1, LANG_RU = 13;
 const NULL_SUBJECT = 0x6DD33865;		// the "subject" of the game's internal live records
 
+// ts2.js reads the strings of a text list that are not UTF-16 as windows-1252. In a Sim's character package the
+// Russian name and biography are UTF-8, and read that way they come out as "Ð¢Ð°Ñ€Ð°Ñ" (seen on 2026-12-21). A
+// string whose bytes are valid UTF-8 is therefore read again as UTF-8; anything else stays as it was read.
+// The bytes 0x80 to 0x9F are the ones windows-1252 does not read as their own number; the five it leaves
+// undefined (0x81, 0x8D, 0x8F, 0x90, 0x9D) come back as U+0081 and so on, which is their number.
+const CP1252_HIGH = { 0x80: '€', 0x82: '‚', 0x83: 'ƒ', 0x84: '„', 0x85: '…', 0x86: '†', 0x87: '‡', 0x88: 'ˆ', 0x89: '‰', 0x8A: 'Š', 0x8B: '‹', 0x8C: 'Œ', 0x8E: 'Ž', 0x91: '‘', 0x92: '’', 0x93: '“', 0x94: '”', 0x95: '•', 0x96: '–', 0x97: '—', 0x98: '˜', 0x99: '™', 0x9A: 'š', 0x9B: '›', 0x9C: 'œ', 0x9E: 'ž', 0x9F: 'Ÿ' };
+const BYTE_OF = new Map(Object.keys(CP1252_HIGH).map(b => [CP1252_HIGH[b], Number(b)]));
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+function utf8Again(s) {
+  if (!/[^\u0000-\u007F]/.test(s)) return s;
+  const bytes = [];
+  for (const ch of s) {
+    const mapped = BYTE_OF.get(ch);
+    if (mapped !== undefined) bytes.push(mapped);
+    else if (ch.codePointAt(0) <= 0xFF) bytes.push(ch.codePointAt(0));
+    else return s; // a character that is no byte of a windows-1252 text: the string was never UTF-8
+  }
+  try { return UTF8.decode(Uint8Array.from(bytes)); } catch (err) { return s; }
+}
+
 // strings of a text list by language: { 1: [...], 13: [...] }
 function byLanguage(d) {
   const out = {};
   try {
-    for (const s of T.readTextList(d, 64).strings) (out[s.used] = out[s.used] || []).push(s.s);
+    for (const s of T.readTextList(d, 64).strings) (out[s.used] = out[s.used] || []).push(utf8Again(s.s));
   } catch (err) { /* unreadable: nothing known about it */ }
   return out;
 }
 
-// first and last name of a Sim in the game's language (lang 'ru'), falling back to the English one.
-// The strings of one language are: first name, biography, last name.
+// first name, biography and last name of a Sim in the game's language (lang 'ru'), falling back to the English
+// ones. The strings of one language are: first name, biography, last name.
 function namesOf(d, lang) {
   const t = byLanguage(d);
-  const raw = ((lang === 'ru' && (t[LANG_RU] || [])[0]) ? t[LANG_RU] : t[LANG_EN]) || [];
-  return { first: raw[0] || '', last: raw.length >= 3 ? raw[2] || '' : raw[1] || '' };
+  const ru = lang === 'ru' ? (t[LANG_RU] || []) : [];
+  const raw = (ru[0] ? ru : t[LANG_EN]) || [];
+  return { first: raw[0] || '', bio: raw[1] || '', last: raw.length >= 3 ? raw[2] || '' : raw[1] || '' };
 }
 
 // the texts of a memory in the wanted language, for a female owner where the game has a separate form
@@ -88,7 +109,7 @@ class Memories {
     return types;
   }
 
-  // The Sims of one neighborhood: GUID -> names, from their character packages.
+  // The Sims of one neighborhood: GUID -> names and biography, from their character packages.
   _loadSims(dir, lang) {
     const sims = new Map();
     const chars = path.join(dir, 'Characters');
@@ -102,10 +123,10 @@ class Memories {
         const d = getBody(pk, o).data;
         const guid = d.readUInt32LE(0x5C) >>> 0;
         const c = pk.res.find(x => x.type === CTSS && x.inst === 0x7D0);
-        let first = '', last = '';
-        if (c) { try { ({ first, last } = namesOf(getBody(pk, c).data, lang)); } catch (err) { /* names unknown */ } }
+        let first = '', last = '', bio = '';
+        if (c) { try { ({ first, last, bio } = namesOf(getBody(pk, c).data, lang)); } catch (err) { /* names unknown */ } }
         if (!first) first = (T.cstr(d, 0, 64).s.split(' - ')[1] || '').trim();
-        sims.set(guid, { first, last, file: f });
+        sims.set(guid, { first, last, bio, file: f });
       } finally { close(pk); }
     }
     return sims;

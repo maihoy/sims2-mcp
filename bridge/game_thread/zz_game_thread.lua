@@ -8,12 +8,27 @@
 -- Parameters from the script: 0 = id of the controller object, 1 = 7 in "report" mode (2 = Push result).
 -- Commands come from <user dir>/llm_bridge/queue.txt, one per write; the answer goes to queue_result.txt:
 --   Push|sim|object|number[|p0[|p1[|p2[|p3]]]]  queue interaction <number> of <object>'s pie menu for the Sim
---   RunTree|name|myObjectId|p0|p1|p2
 --   Cheat|text
+--   SetRel|a|b|<var>|<value>          relationship variable <var> (STR, LTR, Flags, Flags2, AttractionScore...: RelVars) that
+--                                     neighbor a holds towards neighbor b, written with SetNeighborRelationship
+--   RelFlag|a|b|<flag>|<0|1>          one relationship flag a holds towards b (Crush, Love, GoingSteady, Engaged, Married,
+--                                     Friend, BestFriend, Enemy, Contact: RelFlags), set or cleared
+--   SetNPData|nid|<field>|<value>     person data of any Sim of the neighborhood, by neighbor id (GetNPData|nid|<field> reads it)
+--   SetPFlag|sim|<flag>|<0|1>         one state of a Sim kept as a flag of person data 0x54 (Vampire, Is Zombie, Is Witch,
+--                                     Is Plantman, Lycanthropy - Carrier / - Active, Permanent Platinum: PersonDataFlags1)
+--   RunTreeInSim|name|sim|p0|p1|p2|p3[|guid]
+--                                     a tree run AS THE SIM (My = the Sim), through zz_in_sim.lua: the private tree
+--                                     "Sub - In Sim Stack" of the controller starts "LLM Bridge - In Sim" in the stack of
+--                                     the Sim (package of 2026-12-22). With a guid the tree is the one of that object type
+--                                     (RunTreeWithGuid): e.g. "Cure Vampirism" of Potion - Vampire Cure, GUID 0x8F9CACF7
 --   Motive|sim|motive|value
 --   SetGlob|<name or index>|<value>   write a simulator global (table SimulatorGlobal, index 0..0x3B, checked by the game)
 --   GetGlob|<name or index>
 --   Ping
+-- RunTree|name|objectId|p0|p1|p2[|p3]  run a tree of the globals by name. The game runs it as the RUNNING object, and that
+--   is this controller (its package's script called this file), not the object of the id: "My" in the tree is the
+--   controller, "Stack Object" is the object of the id. A function that reads "My" (My object id, My person data,
+--   "Am I ...?") answers false or does nothing; one that takes its Sims from the Stack Object and the parameters works.
 -- SetSimulatorGlobal is the game's own Lua function next to GetSimulatorGlobal; its arguments are (index, value)
 -- after the open-source engine reimplementation NeoTS2 (src/sim/lua_objects.cpp). The names are in tables.txt.
 -- The game's Lua is 5.0: no "..." and no hexadecimal numbers.
@@ -33,6 +48,10 @@ local dir = GetUserDirectory() .. "/llm_bridge"
 local function answer(text)
 	pcall(function() WriteFile(dir .. "/queue_result.txt", text .. "\nEND\n") end)
 	pcall(function() WriteFile(dir .. "/queue.txt", "") end)
+end
+-- why "a tree as the Sim" may not work in this game
+local function controllerPackageNote()
+	return 'the controller package in Downloads has no tree "Sub - In Sim Stack" or "LLM Bridge - In Sim", or the game does not find them: rebuild it with tools\\build-controller.js (2026-12-22 or later) and restart the game'
 end
 
 -- Refuse controlling visitors, unselectable Sims, or technical NPCs (e.g. *NPC - Penguin, delivery, maid).
@@ -151,12 +170,137 @@ if sp ~= nil then
 end
 
 local result = "unknown command"
-if line == "Ping" then
+-- Relationships and the person data of Sims that are not on the lot are written with the game's own Lua, not with a
+-- tree: the trees for them keep their working values in the attributes of "My", and My is the controller here.
+local s9, e9, ra, rb, rv, rvalue = string.find(line, "^SetRel|(%d+)|(%d+)|([%w ]+)|(%-?%d+)%s*$")
+local f9, ef9, fa, fb, fname, fon
+if s9 == nil then f9, ef9, fa, fb, fname, fon = string.find(line, "^RelFlag|(%d+)|(%d+)|([%w ]+)|([01])%s*$") end
+local n9, en9, nid9, fld9, val9
+if s9 == nil and f9 == nil then n9, en9, nid9, fld9, val9 = string.find(line, "^SetNPData|(%d+)|([^|]+)|(%-?%d+)%s*$") end
+local g9, eg9, gid9, gfld9
+if s9 == nil and f9 == nil and n9 == nil then g9, eg9, gid9, gfld9 = string.find(line, "^GetNPData|(%d+)|([^|]+)%s*$") end
+local p9, ep9, psim, pflag, pon
+if s9 == nil and f9 == nil and n9 == nil and g9 == nil then p9, ep9, psim, pflag, pon = string.find(line, "^SetPFlag|(%d+)|([%w %-]+)|([01])%s*$") end
+local q9, eq9, qsim, qflag
+if s9 == nil and f9 == nil and n9 == nil and g9 == nil and p9 == nil then q9, eq9, qsim, qflag = string.find(line, "^GetPFlag|(%d+)|([%w %-]+)%s*$") end
+local i9, ei9, iname, isim, ia, ib, ic, id, ig
+if s9 == nil and f9 == nil and n9 == nil and g9 == nil and p9 == nil then i9, ei9, iname, isim, ia, ib, ic, id, ig = string.find(line, "^RunTreeInSim|([^|]+)|(%-?%d+)|(%-?%d+)|(%-?%d+)|(%-?%d+)|(%-?%d+)|(%d+)%s*$") end
+if i9 == nil and s9 == nil and f9 == nil and n9 == nil and g9 == nil and p9 == nil and q9 == nil then i9, ei9, iname, isim, ia, ib, ic, id = string.find(line, "^RunTreeInSim|([^|]+)|(%-?%d+)|(%-?%d+)|(%-?%d+)|(%-?%d+)|(%-?%d+)%s*$") end
+local function relNow(na, nb, idx)
+	local ok, v = pcall(GetNeighborRelationship, na, nb, idx)
+	if ok then return tostring(v) end
+	return "?"
+end
+local function fieldIndex(text)
+	if PersonData ~= nil and PersonData[text] ~= nil then return PersonData[text] end
+	return tonumber(text)
+end
+if s9 ~= nil then
+	local idx = RelVars ~= nil and RelVars[rv] or tonumber(rv)
+	if idx == nil or RelVars == nil then result = "SetRel " .. rv .. " -> unknown relationship variable"
+	else
+		local na, nb, val = tonumber(ra), tonumber(rb), tonumber(rvalue)
+		local ok, err = pcall(SetNeighborRelationship, na, nb, idx, val)
+		result = "SetRel " .. rv .. " (" .. idx .. ") " .. na .. "->" .. nb .. " := " .. val .. " -> " .. (ok and ("ok, now " .. relNow(na, nb, idx)) or ("error " .. tostring(err)))
+	end
+elseif f9 ~= nil then
+	local bit = RelFlags ~= nil and RelFlags[fname] or nil
+	if bit == nil or RelVars == nil then result = "RelFlag " .. fname .. " -> unknown relationship flag"
+	else
+		local na, nb = tonumber(fa), tonumber(fb)
+		local okg, old = pcall(GetNeighborRelationship, na, nb, RelVars["Flags"])
+		if not okg then result = "RelFlag " .. fname .. " " .. na .. "->" .. nb .. " -> error " .. tostring(old)
+		else
+			local okf, new = pcall(function() if fon == "1" then return SetFlag(old, bit) else return ClearFlag(old, bit) end end)
+			local oks, errs = false, new
+			if okf then oks, errs = pcall(SetNeighborRelationship, na, nb, RelVars["Flags"], new) end
+			local now = "?"
+			if okf and oks then local isok, is = pcall(IsFlagSet, tonumber(relNow(na, nb, RelVars["Flags"])), bit); if isok then now = tostring(is) end end
+			result = "RelFlag " .. fname .. " " .. na .. "->" .. nb .. " := " .. fon .. " -> " .. ((okf and oks) and ("ok, now " .. now .. ", flags " .. relNow(na, nb, RelVars["Flags"])) or ("error " .. tostring(okf and errs or new)))
+		end
+	end
+elseif n9 ~= nil then
+	local fidx = fieldIndex(fld9)
+	if fidx == nil then result = "SetNPData " .. fld9 .. " -> unknown PersonData field"
+	else
+		local okc, nb9 = pcall(CachedNeighbor.new, tonumber(nid9))
+		local ok, err = false, nb9
+		if okc and nb9 ~= nil then ok, err = pcall(function() nb9:setPersonData(fidx, tonumber(val9)) end) end
+		local now = "?"
+		if ok then local okr, v = pcall(function() return nb9:getPersonData(fidx) end); if okr then now = tostring(v) end end
+		result = "SetNPData " .. fld9 .. " (" .. fidx .. ") of neighbor " .. nid9 .. " := " .. val9 .. " -> " .. (ok and ("ok, now " .. now) or ("error " .. tostring(err)))
+	end
+elseif g9 ~= nil then
+	local fidx = fieldIndex(gfld9)
+	if fidx == nil then result = "GetNPData " .. gfld9 .. " -> unknown PersonData field"
+	else
+		local okc, nb9 = pcall(CachedNeighbor.new, tonumber(gid9))
+		local ok, v = false, nb9
+		if okc and nb9 ~= nil then ok, v = pcall(function() return nb9:getPersonData(fidx) end) end
+		result = "GetNPData " .. gfld9 .. " (" .. fidx .. ") of neighbor " .. gid9 .. " -> " .. (ok and tostring(v) or ("error " .. tostring(v)))
+	end
+elseif p9 ~= nil then
+	-- one of the states of a Sim the game keeps as flags of its person data 0x54 ("PersonData Flags 1"): Vampire, Is Zombie,
+	-- Is Witch, Is Plantman, Lycanthropy - Carrier / - Active, Permanent Platinum ... (the game's table PersonDataFlags1).
+	-- The flag alone makes the Sim one of these for every check of the game; the looks come with the trees (become/cure).
+	local bit = PersonDataFlags1 ~= nil and PersonDataFlags1[pflag] or nil
+	local ctrlOk9, ctrlWhy9 = checkControllable(tonumber(psim))
+	if bit == nil then result = "SetPFlag " .. pflag .. " -> unknown flag (PersonDataFlags1)"
+	elseif not ctrlOk9 then result = "SetPFlag refused (sim " .. psim .. " not controllable: " .. tostring(ctrlWhy9) .. ")"
+	else
+		local p = CachedPerson.new(tonumber(psim))
+		local ok, err = pcall(function()
+			local f = p:getPersonData(84)
+			p:setPersonData(84, pon == "1" and SetFlag(f, bit) or ClearFlag(f, bit))
+		end)
+		local now = "?"
+		if ok then local okr, v = pcall(function() return IsFlagSet(p:getPersonData(84), bit) end); if okr then now = tostring(v) end end
+		result = "SetPFlag " .. pflag .. " (" .. bit .. ") of " .. psim .. " := " .. pon .. " -> " .. (ok and ("ok, now " .. now) or ("error " .. tostring(err)))
+	end
+elseif q9 ~= nil then
+	local bit = PersonDataFlags1 ~= nil and PersonDataFlags1[qflag] or nil
+	if bit == nil then result = "GetPFlag " .. qflag .. " -> unknown flag (PersonDataFlags1)"
+	else
+		local p = CachedPerson.new(tonumber(qsim))
+		local ok, v = pcall(function() return IsFlagSet(p:getPersonData(84), bit) end)
+		result = "GetPFlag " .. qflag .. " (" .. bit .. ") of " .. qsim .. " -> " .. (ok and tostring(v) or ("error " .. tostring(v)))
+	end
+elseif i9 ~= nil then
+	-- A tree run AS THE SIM (zz_in_sim.lua). A tree that RunTree runs from here runs as the controller ("My" is the
+	-- controller), and the trees that change a Sim itself read My. So the private tree "Sub - In Sim Stack" of the
+	-- controller does it: primitive 0x1C "Run Tree by Name", type 1 = run in the stack object's stack, starts
+	-- "LLM Bridge - In Sim" in the stack of the Sim, and that tree's LUA primitive runs zz_in_sim.lua there, where
+	-- the Sim is the running object. Tried in play on 2026-12-22: a private tree of the controller's package is found
+	-- by name; a tree that package adds to the GLOBAL group is not found from the controller (RunTree by name: false),
+	-- while the Sim finds "LLM Bridge - In Sim" in its own scope (the package puts it into PersonGlobals as well).
+	-- The request and the answer go through two files.
+	local sim = tonumber(isim)
+	local simOk = true
+	if GlobalObjManager ~= nil then
+		local ok1, v1 = pcall(function() return GlobalObjManager:verifyObjectId(sim) end)
+		if ok1 then simOk = (v1 ~= false and v1 ~= nil and v1 ~= 0 and v1 ~= "0") end
+	end
+	if not simOk then result = "RunTreeInSim " .. iname .. " as " .. isim .. " -> refused: not an object of the lot"
+	else
+		LLM_IN_SIM_STAMP = (LLM_IN_SIM_STAMP or 0) + 1
+		local stamp = tostring(LLM_IN_SIM_STAMP)
+		pcall(function() WriteFile(dir .. "/in_sim_result.txt", "") end)
+		pcall(function() WriteFile(dir .. "/in_sim_request.txt", stamp .. "|" .. tostring(tonumber(ig) or 0) .. "|" .. iname .. "|" .. isim .. "|" .. ia .. "|" .. ib .. "|" .. ic .. "|" .. id) end)
+		local ok, r = pcall(RunTree, "Sub - In Sim Stack", 0, sim, 0, 0, 0, 0)
+		local res = string.gsub(ReadFile(dir .. "/in_sim_result.txt") or "", "%s*END%s*$", "")
+		local head = "^" .. stamp .. "|"
+		if string.find(res, head) ~= nil then result = "RunTreeInSim " .. iname .. " as " .. isim .. " -> ok; in sim: " .. res
+		elseif ok and r == true then result = "RunTreeInSim " .. iname .. " as " .. isim .. " -> the tree started, but the Sim's context did not answer"
+		else result = "RunTreeInSim " .. iname .. " as " .. isim .. " -> not started (" .. (ok and tostring(r) or ("error " .. tostring(r))) .. "); in sim: no answer from the Sim's context (" .. controllerPackageNote() .. ")" end
+	end
+elseif line == "Ping" then
 	result = "pong (game thread)"
 else
-	local s2, e2, name, a, b, c, d = string.find(line, "^RunTree|([^|]+)|(%-?%d+)|(%-?%d+)|(%-?%d+)|(%-?%d+)%s*$")
+	-- the fourth parameter is optional (a BHAV has four; some functions read them all)
+	local s2, e2, name, a, b, c, d, f = string.find(line, "^RunTree|([^|]+)|(%-?%d+)|(%-?%d+)|(%-?%d+)|(%-?%d+)|(%-?%d+)%s*$")
+	if s2 == nil then s2, e2, name, a, b, c, d = string.find(line, "^RunTree|([^|]+)|(%-?%d+)|(%-?%d+)|(%-?%d+)|(%-?%d+)%s*$") end
 	if s2 ~= nil then
-		local ok, r = pcall(RunTree, name, tonumber(a), tonumber(b), tonumber(c), tonumber(d))
+		local ok, r = pcall(RunTree, name, tonumber(a), tonumber(b), tonumber(c), tonumber(d), tonumber(f) or 0)
 		if ok then result = "RunTree " .. name .. " on " .. a .. " -> ok " .. tostring(r)
 		else result = "RunTree " .. name .. " on " .. a .. " -> error " .. tostring(r) end
 	else

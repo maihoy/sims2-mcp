@@ -59,14 +59,15 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   check('ping', ping.result && Object.keys(ping.result).length === 0);
   const list = await rpc('tools/list', {});
   const names = list.result.tools.map(t => t.name);
-  const EXPECTED = ['get_game_state', 'get_sim_wants', 'get_sim_memories', 'list_objects', 'get_object_actions', 'push_interaction', 'cancel_interaction', 'cancel_current_interaction', 'set_motive', 'set_global', 'get_global', 'show_notification', 'run_cheat', 'teleport_object', 'bridge_status'];
-  check(`tools/list -> ${EXPECTED.length} tools`, names.length === EXPECTED.length && EXPECTED.every(n => names.includes(n)), names.join(', '));
+  const EXPECTED = ['get_game_state', 'wait', 'get_sim_wants', 'get_sim_memories', 'list_objects', 'get_object_actions', 'push_interaction', 'cancel_interaction', 'cancel_current_interaction', 'set_motive', 'set_global', 'get_global', 'show_notification', 'run_cheat', 'cheat', 'set_sim_data', 'set_relationship', 'cheat_sim', 'age_up', 'list_game_functions', 'teleport_object', 'bridge_status'];
+  check(`tools/list -> ${EXPECTED.length} tools (run_game_function only while the server is started for it)`, names.length === EXPECTED.length && EXPECTED.every(n => names.includes(n)) && !names.includes('run_game_function'), names.join(', '));
   const dup = names.filter((x, i) => names.indexOf(x) !== i);
   check('tool names unique', dup.length === 0, dup.join(','));
   const noSchema = list.result.tools.filter(t => !t.inputSchema || !t.description).map(t => t.name);
   check('every tool has a description and a schema', noSchema.length === 0, noSchema.join(','));
   const reqOk = list.result.tools.every(t => !t.inputSchema.required || t.inputSchema.required.every(r => t.inputSchema.properties && t.inputSchema.properties[r]));
   check('required fields exist in schemas', reqOk);
+
 
   const st = dataOf(await tool('get_game_state'));
   check('get_game_state parses the real state.txt', st.clock && Array.isArray(st.sims) && st.family, `clock ${st.clock && st.clock.time} paused=${st.clock && st.clock.paused} freeWill=${st.clock && st.clock.freeWill} family="${st.family && st.family.name}" funds=${st.family && st.family.funds}`);
@@ -140,10 +141,64 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
       check('a GUID that the game and Downloads both define -> Downloads wins', Boolean(rep && rep.name) && String(rep.source).startsWith('Downloads/'), brief(rep && { name: rep.name, guid: rep.guidHex, source: rep.source, menuSource: rep.menuSource, actions: (rep.actions || []).length }, 220) + `  (${both.length} such GUIDs)`);
     }
     check('the index read every package of the game and of Downloads', idx.unreadable === 0 && idx.definitions > 10000, brief(own.stats(), 160));
+
+    // a package that keeps to the group 0xFFFFFFFF has that group to itself (SimPe indexes its resources a second
+    // time under a "local group"): two such packages may use the same table numbers, and each object must get the
+    // menu of its own package - as each tile of a multi-tile object gets its own
+    const tmpDl = path.join(work, 'localgroup');
+    fs.rmSync(tmpDl, { recursive: true, force: true });
+    fs.mkdirSync(tmpDl, { recursive: true });
+    const { writePackage } = require(path.join(toolsDir, 'dbpfw.js'));
+    const tHead = name => { const h = Buffer.alloc(64); h.write(name, 0, 'latin1'); return h; };
+    const tObjd = (name, guid, ttabInst) => { const b = Buffer.alloc(0x70); b.write(name, 0, 'latin1'); b.writeUInt16LE(ttabInst, 0x4E); b.writeUInt32LE(guid, 0x5C); return b; };
+    const tTtab = (name, stringIndex) => {
+      const count = Buffer.alloc(5); count.writeUInt16LE(1, 0); count.writeUInt16LE(0x54, 2);
+      const line = Buffer.alloc(54); line.writeUInt16LE(0x1000, 0); line.writeUInt32LE(0x00000C44, 4); line.writeUInt32LE(stringIndex, 8); line.writeInt32LE(-1, 24);
+      return Buffer.concat([tHead(name), count, line]);
+    };
+    const tTtas = (name, text) => {
+      const head = Buffer.alloc(4); head.writeUInt16LE(0xFFFD, 0); head.writeUInt16LE(6, 2);
+      const entries = [];
+      for (let i = 0; i < 6; i++) entries.push(Buffer.from([1]), Buffer.from(`${i === 5 ? text : `entry ${i}`}\0`, 'latin1'), Buffer.from('\0', 'latin1'));
+      return Buffer.concat([tHead(name), head, ...entries]);
+    };
+    const LG = 0xFFFFFFFF, GG = 0x7E570001;
+    for (const [file, name, guid, text] of [['a', 'Test Local A', 0x7E57A001, 'Alpha Line'], ['b', 'Test Local B', 0x7E57A002, 'Beta Line']]) {
+      writePackage(path.join(tmpDl, `${file}.package`), [
+        { type: 0x4F424A44, group: LG, inst: 0x41A7, data: tObjd(name, guid, 0x81) },
+        { type: 0x54544142, group: LG, inst: 0x81, data: tTtab(name, 5) },
+        { type: 0x54544173, group: LG, inst: 0x81, data: tTtas(name, text) },
+      ]);
+    }
+    writePackage(path.join(tmpDl, 'c.package'), [
+      { type: 0x4F424A44, group: GG, inst: 0x41A7, data: tObjd('Test Grouped', 0x7E57A003, 0x81) },
+      { type: 0x54544142, group: GG, inst: 0x81, data: tTtab('Test Grouped', 5) },
+      { type: 0x54544173, group: GG, inst: 0x81, data: tTtas('Test Grouped', 'Grouped Line') },
+      { type: 0x4F424A44, group: LG, inst: 0x41B0, data: tObjd('Test Multi', 0x7E57A004, 0xFFFF) },
+      { type: 0x4F424A44, group: LG, inst: 0x41B1, data: tObjd('Test Multi - (0,0)', 0x7E57A005, 0x82) },
+      { type: 0x54544142, group: LG, inst: 0x82, data: tTtab('Test Multi', 5) },
+      { type: 0x54544173, group: LG, inst: 0x82, data: tTtas('Test Multi', 'Tile Line') },
+    ]);
+    const ownLocal = new ActionCatalog(gameRoot, tmpDl);
+    const la = await ownLocal.lookup('0x7E57A001'), lb = await ownLocal.lookup('0x7E57A002'), lc = await ownLocal.lookup('0x7E57A003'), lm = await ownLocal.lookup('0x7E57A004');
+    const namesOf = r => (r.actions || []).map(a => a.name.trim()).join(',');
+    check('two packages in the group 0xFFFFFFFF with the same table numbers: each object gets the menu of its own package', la.found && lb.found && namesOf(la) === 'Alpha Line' && namesOf(lb) === 'Beta Line', `a="${namesOf(la)}" b="${namesOf(lb)}"`);
+    check('an object of an ordinary group still finds its table by group and instance', lc.found && namesOf(lc) === 'Grouped Line', `"${namesOf(lc)}"`);
+    check('the lead tile of a multi-tile object without a table of its own gets the lines of its tiles', lm.found && namesOf(lm) === 'Tile Line' && /tiles/.test(lm.note || ''), `"${namesOf(lm)}" ${brief(lm.note, 80)}`);
+    const gameOnly = new ActionCatalog(gameRoot, path.join(work, 'no-downloads'));
+    await gameOnly.ensureIndex();
+    check('the index counts the definitions that keep to the group 0xFFFFFFFF (the four of the test packages and those of the game)', ownLocal.stats().localDefinitions === gameOnly.stats().localDefinitions + 4, `${ownLocal.stats().localDefinitions} with the test packages, ${gameOnly.stats().localDefinitions} in the game's own`);
   }
   if (person) {
     const pe = dataOf(await tool('get_object_actions', { object_id: person.id, query: '^Talk|^Hug|^Greet|^Entertain|^Play' }));
     check('get_object_actions on a Sim (PersonGlobals)', pe.isPerson === true && pe.actions.length > 0, `${pe.totalMatched} matched; ` + brief(pe.actions.map(a => `${a.action_id}=${a.name.trim()}`), 220));
+    // the menu of a Sim is the table read last: where a package in Downloads replaces PersonGlobals, its lines
+    // are the Sim's (the "Spawn..." menu of the cheat objects is made that way)
+    if (person && /^Downloads\//.test(String(pe.source))) {
+      const plain = dataOf(await tool('get_object_actions', { object_id: person.id, query: '^Spawn' }));
+      const withDebug = dataOf(await tool('get_object_actions', { object_id: person.id, query: '^Spawn', include_debug: true }));
+      check('a Sim\'s menu comes from the package that replaces PersonGlobals (custom content first): its "Spawn..." lines are there with include_debug, with a hint how to push them', withDebug.actions.length > 0 && withDebug.actions.every(a => /^Spawn\.\.\.\//.test(a.name.trim()) && a.debug_only === true && a.hidden !== true) && /include_debug = true/.test(withDebug.spawnHint || '') && plain.actions.length === 0, `${withDebug.actions.length} Spawn lines from ${withDebug.source}; ` + brief(withDebug.spawnHint, 160));
+    } else check('a Sim\'s menu comes from the game\'s own PersonGlobals here (the "Spawn..." check needs a package in Downloads that replaces it)', true, `source ${pe.source}`);
   }
   if (phone) {
     const ph = dataOf(await tool('get_object_actions', { object_id: phone.id }));
@@ -157,7 +212,7 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   // babies and toddlers (a co-player lost a session to this on 2026-12-21): the stage of life of every Sim, and
   // the menus that mislead - a crib has no Sleep, a fridge's "Get Bottle" is not a pie-menu line, a bed is not
   // for toddlers, and "Toss In Air" 460 belongs to the pets
-  const { LIFE_STAGES } = require(path.join(mcpDir, 'bridge_client.js'));
+  const { LIFE_STAGES, queueLength: queueLengthOf } = require(path.join(mcpDir, 'bridge_client.js'));
   check('every Sim comes with lifeStage, read from the game\'s Person Age code', st.sims.length > 0 && st.sims.every(s => s.lifeStage === (LIFE_STAGES[s.age] || null)), st.sims.map(s => `${s.name.split(' ')[0]}: age ${s.age} -> ${s.lifeStage}`).join('; '));
   if (gameRoot) {
     const { readPackage, getBody, close } = require(path.join(toolsDir, 'dbpf.js'));
@@ -208,6 +263,26 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   const tUnknown = Date.now();
   const gone = await tool('get_object_actions', { object_id: unknownId });
   check('an object id that is not on the lot -> clean error at once when the game does not report', isErr(gone) && /not on the lot/.test(textOf(gone)) && Date.now() - tUnknown < 3000, brief(textOf(gone), 170));
+  // wait lets time pass without polling; with the game away it answers at once and sends nothing
+  const tw = Date.now();
+  const wAway = await tool('wait', { seconds: 20, sim_id: (st.sims.find(s => s.controllable) || {}).id });
+  const wAwayData = dataOf(wAway);
+  check('wait with the game away -> at once "not_running", a summary of the controllable Sims, nothing sent', !isErr(wAway) && wAwayData.ok === true && wAwayData.reason === 'not_running' && Date.now() - tw < 3000 && wAwayData.sims.every(s => st.sims.find(x => x.id === s.id && x.controllable)) && 'waitedSeconds' in wAwayData && 'lowestMotive' in (wAwayData.sims[0] || { lowestMotive: 0 }), brief(wAwayData, 200));
+  const wBad = await tool('wait', { seconds: 0 });
+  check('wait with seconds outside 1..50 -> refused', isErr(wBad) && /seconds/.test(textOf(wBad)), brief(textOf(wBad), 100));
+  check('idle and queueLength of every Sim agree with the queue line of state.txt', st.sims.every(s => s.queueLength === queueLengthOf(s.queue) && s.idle === (queueLengthOf(s.queue) === 0 && /^\?@\?:\?/.test(s.currentInteraction))), st.sims.filter(s => s.controllable).map(s => `${s.name.split(' ')[0]}: idle=${s.idle} len=${s.queueLength}`).join('; '));
+  check('nothing was written to the bridge folder by the reads and the wait', !fs.existsSync(path.join(tmp, 'queue.txt')) && (!fs.existsSync(path.join(tmp, 'command.txt')) || fs.readFileSync(path.join(tmp, 'command.txt'), 'utf8').trim() === ''));
+  // the zodiac sign of every Sim, from the game's own code (the bridge script writes it since v0.4.0: when the
+  // codes are missing, state.txt was written by an older script - node tools\install-bridge.js, then reload)
+  const { ZODIAC_SIGNS } = require(path.join(mcpDir, 'bridge_client.js'));
+  check('every Sim carries the game\'s zodiac code and the name of its sign (the game\'s table "Zodiac Sign": 1 Aries ... 12 Pisces)', st.sims.length > 0 && st.sims.every(s => typeof s.zodiac === 'number' && s.zodiacSign === (ZODIAC_SIGNS[s.zodiac - 1] || null)), st.sims.map(s => `${s.name.split(' ')[0]}: ${s.zodiac === undefined ? 'no code' : s.zodiac + ' ' + (s.zodiacSign || '(no sign)')}`).join('; '));
+  // the biographies are read from the saved neighborhood in the background and appear with the next answers
+  if (!gameRoot) check('the biographies of the household are read in the background (skipped: the game was not found)', true, 'skipped');
+  else {
+    let bioState = null;
+    for (let i = 0; i < 15 && !bioState; i++) { await new Promise(resolve => setTimeout(resolve, 1000)); const s2 = dataOf(await tool('get_game_state')); if (s2.sims.some(s => s.controllable && 'biography' in s)) bioState = s2; }
+    check('the biographies of the household are read in the background (as of the last save)', Boolean(bioState) && bioState.sims.filter(s => s.controllable && s.neighborId).every(s => s.biography === null || typeof s.biography === 'string'), bioState ? bioState.sims.filter(s => s.controllable && 'biography' in s).map(s => `${s.name.split(' ')[0]}: ${s.biography ? brief(s.biography, 50) : '(none in the last save)'}`).join('; ') : '(no biography within 15 s)');
+  }
   // memories. The saved answer always carries dates and says "saved"; the live answer exists only where the
   // real game runs on this machine (it has no dates and says "live"); the formatter itself is checked on
   // records made from saved ones, which needs no running game.
@@ -274,6 +349,11 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
       const unknownSubject = mo.ofSimLive(nid, guid, 'en', false, [{ records: [[usable[0].type.guid, 0x12345678, 0, 0, 0, 0, 0]] }], []);
       check('a subject nobody knows is named "unknown (0x...)" instead of crashing', Boolean(unknownSubject) && unknownSubject.count === 1 && (!unknownSubject.memories[0].subject || /unknown \(0x12345678\)/.test(unknownSubject.memories[0].subject.name)));
       check('a Sim\'s last name is never a sentence of the biography', [...hood.sims.values()].every(s => s.last.length < 40 || !/[.!?] /.test(s.last)), [...hood.sims.values()].filter(s => s.last.length >= 40 && /[.!?] /.test(s.last)).length + ' suspicious');
+      // the names of a character package are UTF-8; read as windows-1252 they come out as "Ð¢Ð°Ñ€Ð°Ñ" (2026-12-21)
+      const names = [...hood.sims.values()];
+      if (st.sims.some(s => /[^\u0000-\u007F]/.test(s.name || ''))) {
+        check('the Russian names of the character packages are read as UTF-8, not as windows-1252', names.some(s => /[\u0400-\u04FF]/.test(s.first)) && !names.some(s => /[\u00C0-\u00FF][\u0080-\u00BF\u2018-\u201D\u2026]/.test(s.first + s.last)), `${names.filter(s => /[\u0400-\u04FF]/.test(s.first)).length} Cyrillic first names of ${names.length}`);
+      } else check('the Russian names of the character packages are read as UTF-8 (skipped: no Sim of the lot has a non-English name)', true, 'skipped');
     }
   }
   const wants = await tool('get_sim_wants', {});
@@ -284,10 +364,43 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   check('bridge_status tells the clock of the bridge scripts (null while they do not report one) and the state of the action catalog', bs && ('commandClock' in bs) && (bs.commandClock === null || (bs.commandClock.clock && bs.commandClock.maxAgeSeconds > 0)) && bs.actionCatalog && bs.actionCatalog.ready === true && bs.actionCatalog.definitions > 10000, brief({ commandClock: bs.commandClock, actionCatalog: bs.actionCatalog }, 200));
   const badPush = await tool('push_interaction', { sim_id: 1, object_id: 1, action_id: '0' });
   check('push_interaction with a wrong type is refused', isErr(badPush) && /whole number/.test(textOf(badPush)));
+  // the cheat tools: the console cheats by name, the fields of a Sim, the game functions by name
+  const cheatOff = await tool('run_game_function', { name: 'Pregnancy - Make Pregnant', object_id: 1 });
+  check('run_game_function is switched off unless the server is started for it', isErr(cheatOff) && /switched off/.test(textOf(cheatOff)), brief(textOf(cheatOff), 120));
+  const fns = dataOf(await tool('list_game_functions', { query: 'Pregnancy', limit: 40 }));
+  check('list_game_functions names the global functions of the game, with the recipes', fns.total > 1000 && fns.matched > 5 && fns.functions.every(f => /pregnancy/i.test(f.name)) && fns.functions.some(f => f.name === 'Pregnancy - Make Pregnant') && Array.isArray(fns.recipes) && fns.recipes.length >= 4, `${fns.total} functions, ${fns.matched} match: ` + brief(fns.functions.map(f => f.name), 200));
+  const fnsKill = dataOf(await tool('list_game_functions', { query: 'Kill', limit: 40 }));
+  check('... and marks the functions that kill or delete as refused', fnsKill.functions.length > 0 && fnsKill.functions.every(f => f.refused), brief(fnsKill.functions.map(f => f.name), 160));
+  const cheatVal = await tool('cheat', { name: 'set_hour', value: 30 });
+  check('cheat with a value out of range is refused before anything is sent', isErr(cheatVal) && /from 0 to 23/.test(textOf(cheatVal)), brief(textOf(cheatVal), 110));
+  const cheatName = await tool('cheat', { name: 'no_such_cheat' });
+  check('cheat with an unknown name is refused', isErr(cheatName) && /Unknown cheat/.test(textOf(cheatName)));
+  const fieldBad = await tool('set_sim_data', { sim_id: 99999, object_id: 1, field: 'Person Age', value: 3 });
+  check('set_sim_data refuses the fields that would break a Sim (the stage of life)', isErr(fieldBad) && /not one of the fields/.test(textOf(fieldBad)) && !fs.existsSync(path.join(tmp, 'queue.txt')), brief(textOf(fieldBad), 150));
+  const fieldOk = await tool('set_sim_data', { sim_id: 99999, field: 'cooking skill', value: 800 });
+  check('set_sim_data takes a field of the list in any case, with the value checked, and is stopped only by the guard (game away)', isErr(fieldOk) && !/not one of the fields/.test(textOf(fieldOk)), brief(textOf(fieldOk), 140));
+  const fieldRange = await tool('set_sim_data', { sim_id: 99999, field: 'zodiac', value: 13 });
+  check('set_sim_data checks the range of the field (zodiac 1..12)', isErr(fieldRange) && /from 1 to 12/.test(textOf(fieldRange)), brief(textOf(fieldRange), 120));
   const unknown = await tool('no_such_tool', {});
   check('unknown tool -> clean error', unknown.result && unknown.result.isError === true);
   const unk2 = await rpc('no/such/method', {});
   check('unknown method -> JSON-RPC error -32601', unk2.error && unk2.error.code === -32601);
+
+  // the blocks that register this server with the clients (tools\mcp-config.js), with the paths of this computer
+  const { build } = require(path.join(toolsDir, 'mcp-config.js'));
+  const serverJs = path.join(mcpDir, 'server.js');
+  const cfg = [];
+  for (const client of ['claude', 'cursor', 'opencode', 'cline']) {
+    try {
+      const entry = block => (client === 'opencode' ? block.mcp.servers.sims2 : block.mcpServers.sims2);
+      const envOf = e => (client === 'opencode' ? e.environment : e.env);
+      const plain = entry(JSON.parse(build(client, {}).json)), safe = entry(JSON.parse(build(client, { SIMS2_SAFE_MODE: '1' }).json));
+      cfg.push((client === 'opencode' ? plain.type === 'local' && plain.command.join(' ') === `node ${serverJs}` : plain.command === 'node' && plain.args.length === 1 && plain.args[0] === serverJs) && envOf(plain) === undefined);
+      cfg.push((client === 'opencode' ? safe.command.join(' ') : safe.args.join(' ')).includes(serverJs) && envOf(safe).SIMS2_SAFE_MODE === '1' && Object.keys(envOf(safe)).length === 1);
+      if (client === 'cline') cfg.push(Array.isArray(plain.autoApprove) && plain.autoApprove.length > 0 && plain.autoApprove.every(t => names.includes(t)) && !plain.autoApprove.includes('push_interaction'));
+    } catch (err) { cfg.push(false); console.log('  !! mcp-config ' + client + ': ' + err.message); }
+  }
+  check('tools\\mcp-config.js: a block for Claude Desktop, Cursor, OpenCode and Cline that parses, names this server.js and takes safe mode; Cline auto-approves only what reads', cfg.length === 9 && cfg.every(Boolean), `${cfg.filter(Boolean).length} of ${cfg.length}`);
 
   console.log(`  (${elapsed()}) checks passed ${passed}, failed ${failed}; non-JSON stdout lines: ${nonJson}; stderr: ${stderr.join('').trim() ? '\n' + stderr.join('').slice(0, 400) : '(empty)'}`);
   child.stdin.end();

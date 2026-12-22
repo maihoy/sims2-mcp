@@ -22,10 +22,18 @@ const GLOB = 0x474C4F42;
 const BHAV = 0x42484156;
 const PERSON_GLOBALS_GROUP = 0x7F01EC29;
 const PERSON_GLOBALS_TTAB = 0x81;
+// the globals of the game: their functions are the BHAVs of this group
+const GLOBAL_GROUP = 0x7FD46CD0;
 // The global function "Hide Menu" (it sets the Sim's "hide interaction" flag and returns true). A pie-menu line
 // whose test function it is never appears in a pie menu: it is a choice of a menu (the player's pick is pushed
 // with p0 = the chosen Sim), an internal state, or the target Sim's part of an interaction.
 const HIDE_MENU = 0x109;
+// A package that keeps its resources in the group 0xFFFFFFFF has that group to itself: the game - and SimPe,
+// which indexes such resources a second time under a "local group" (FileIndex.AddIndexFromPfd) - gives every
+// such package a group of its own. Its pie menus and semi-globals are therefore found in its own file, never in
+// another one that uses the same numbers (seen on 2026-12-21: 0x81 was the Sim Blender's table in one package
+// and a tile's table of the InSIMenator in another, and the menu of one was given for the other).
+const LOCAL_GROUP = 0xFFFFFFFF;
 
 // What the 32 flag bits of a pie-menu line say, by the names SimPE's TTAB editor gives them (pjse,
 // TtabForm.resx and PJSE_help/PieMenus.htm): above all, which Sims may use the line. The names are those of
@@ -105,8 +113,11 @@ class ActionCatalog {
     return this._ownBhav[key] !== true;
   }
 
-  // hideMenuTest: whether a test function equal to HIDE_MENU in this table is the global "Hide Menu"
-  _extractActions(ttabBody, ttasBody, hideMenuTest) {
+  // The lines of a pie-menu table with their English names. fallbackEnglish (index -> text) names the lines
+  // whose text is blank in the table in force: a package that replaces a table with an older one leaves the
+  // lines of later packs without text (seen on 2026-12-21 with the Sim's menu: 50 blank lines), and such a
+  // line gets the game's own name, marked "unnamed".
+  _extractActions(ttabBody, ttasBody, hideMenuTest, fallbackEnglish) {
     const parsed = parseTTAB(ttabBody);
     const english = {};
     T.readTextList(ttasBody, 64).strings.forEach((s, i) => {
@@ -115,8 +126,13 @@ class ActionCatalog {
     const actions = [];
     const seen = new Set();
     for (const l of parsed.lines) {
-      const text = english[l.stringIndex];
-      if (text === undefined) continue;
+      let text = english[l.stringIndex];
+      let unnamed = false;
+      if ((!text || !String(text).trim()) && fallbackEnglish && String(fallbackEnglish[l.stringIndex] || '').trim()) {
+        text = fallbackEnglish[l.stringIndex];
+        unnamed = true;
+      }
+      if (text === undefined || !String(text).trim()) continue;
       const key = `${l.stringIndex}:${text}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -131,6 +147,7 @@ class ActionCatalog {
         flags: `0x${l.flags.toString(16).toUpperCase()}`,
         ages: decoded.ages,
         ...(decoded.pets.length ? { pets: decoded.pets } : {}),
+        ...(unnamed ? { unnamed: true } : {}),
         debug_only: Boolean(l.flags & 0x80) || text.startsWith('*'),
         ...(hideMenuTest && l.test === HIDE_MENU ? { hidden: true } : {}),
       });
@@ -138,31 +155,48 @@ class ActionCatalog {
     return actions;
   }
 
-  lookupPersonActions() {
+  // The pie menu of a Sim: PersonGlobals, the table read last - a package in Downloads may replace it, which
+  // is how the "Spawn..." menu of the cheat objects is made (on 2026-12-21 one package renamed Maxis's own
+  // test-object spawners and took their test functions away) - found like every other table.
+  async lookupPersonActions() {
     if (this.personCache) return this.personCache;
+    const idx = await this.ensureIndex();
+    const tbRec = idx.byKey.get(`${TTAB}:${PERSON_GLOBALS_GROUP}:${PERSON_GLOBALS_TTAB}`);
+    const taRec = idx.byKey.get(`${TTAS}:${PERSON_GLOBALS_GROUP}:${PERSON_GLOBALS_TTAB}`);
+    const tb = tbRec ? this._body(tbRec, TTAB) : null;
+    const ta = taRec ? this._body(taRec, TTAS) : null;
+    if (!tb || !ta) return { found: false, error: 'PersonGlobals TTAB not found in game packages.' };
+    // the game's own text of the lines, for those the table in force leaves blank
+    let gameEnglish = null;
     for (const f of this._getGameFiles()) {
       let pk;
       try { pk = readPackage(f); } catch { continue; }
       try {
-        const tb = pk.res.find(x => x.type === TTAB && x.group === PERSON_GLOBALS_GROUP && x.inst === PERSON_GLOBALS_TTAB);
-        const ta = pk.res.find(x => x.type === TTAS && x.group === PERSON_GLOBALS_GROUP && x.inst === PERSON_GLOBALS_TTAB);
-        if (!tb || !ta) continue;
-        this.personCache = {
-          found: true,
-          name: 'Person (PersonGlobals)',
-          group: hex8(PERSON_GLOBALS_GROUP),
-          ttabInstance: `0x${PERSON_GLOBALS_TTAB.toString(16).toUpperCase()}`,
-          semiGlobal: 'PersonGlobals',
-          source: this._label(f),
-          actions: this._extractActions(getBody(pk, tb).data, getBody(pk, ta).data, this._testIsGlobal(pk, PERSON_GLOBALS_GROUP, HIDE_MENU)),
-          hint: 'Social interactions go with object_id = the target Sim\'s id (Talk.../Chat = 139, Entertain.../Joke = 127, Hug.../Friendly = 91, Hug.../Romantic = 56, Greet = 29). A baby or toddler is the target of an older Sim: Change Diaper = 97, Snuggle = 88, Cuddle Baby = 79, Play With Baby = 171, Play.../Peek-A-Boo = 567. With include_debug = true come the lines Maxis stars although they are ordinary care: *Toss In Air = 124, *Teach To Walk = 128, *Teach To Talk = 129, *Carry Youngster = 189. 460 Toss In Air and 461 Cuddle With Toddler are the pets\' lines, and lines marked "hidden" are internal parts of interactions, not pie-menu entries: to feed a baby or toddler use the fridge (10 Baby Bottle, p0 = the child\'s Sim id), to put it to bed the crib (0 Put To Bed, p0 = the child\'s Sim id).',
-        };
-        return this.personCache;
+        const gta = pk.res.find(x => x.type === TTAS && x.group === PERSON_GLOBALS_GROUP && x.inst === PERSON_GLOBALS_TTAB);
+        if (!gta) continue;
+        gameEnglish = {};
+        T.readTextList(getBody(pk, gta).data, 64).strings.forEach((s, i) => { if (s.used === 1) gameEnglish[i] = s.s; });
+        break;
       } finally {
         close(pk);
       }
     }
-    return { found: false, error: 'PersonGlobals TTAB not found in game packages.' };
+    const actions = this._extractActions(tb, ta, this._testIsGlobal(tbRec, PERSON_GLOBALS_GROUP, HIDE_MENU), gameEnglish);
+    const spawns = actions.filter(a => /^Spawn\.\.\.\//.test(String(a.name).trim()));
+    const unnamed = actions.filter(a => a.unnamed).length;
+    this.personCache = {
+      found: true,
+      name: 'Person (PersonGlobals)',
+      group: hex8(PERSON_GLOBALS_GROUP),
+      ttabInstance: `0x${PERSON_GLOBALS_TTAB.toString(16).toUpperCase()}`,
+      semiGlobal: 'PersonGlobals',
+      source: this._label(tbRec.file),
+      actions,
+      ...(unnamed ? { note: `${unnamed} lines of the Sim's menu have no text in the table in force (${this._label(tbRec.file)} replaces the game's table and carries no text for them): their names here are the game's own, marked "unnamed", and their entries in the game's pie menu are blank.` } : {}),
+      ...(spawns.length ? { spawnHint: `This game has the "Spawn..." menu on its Sims (${spawns.length} lines, shown with include_debug = true). Pushed on a Sim with object_id = that same Sim, a line is meant to create the named object next to the Sim: ${spawns.map(a => `${a.action_id} ${a.name.trim()}`).join('; ')}.` } : {}),
+      hint: 'Social interactions go with object_id = the target Sim\'s id (Talk.../Chat = 139, Entertain.../Joke = 127, Hug.../Friendly = 91, Hug.../Romantic = 56, Greet = 29). A baby or toddler is the target of an older Sim: Change Diaper = 97, Snuggle = 88, Cuddle Baby = 79, Play With Baby = 171, Play.../Peek-A-Boo = 567. With include_debug = true come the lines Maxis stars although they are ordinary care: *Toss In Air = 124, *Teach To Walk = 128, *Teach To Talk = 129, *Carry Youngster = 189. 460 Toss In Air and 461 Cuddle With Toddler are the pets\' lines, and lines marked "hidden" are internal parts of interactions, not pie-menu entries: to feed a baby or toddler use the fridge (10 Baby Bottle, p0 = the child\'s Sim id), to put it to bed the crib (0 Put To Bed, p0 = the child\'s Sim id).',
+    };
+    return this.personCache;
   }
 
   // The pie menu of a semi-global group (objects of one family share it through their GLOB): in the group the
@@ -251,7 +285,7 @@ class ActionCatalog {
 
   async _buildIndex() {
     const started = Date.now();
-    const idx = { byGuid: new Map(), byName: new Map(), byGuidGame: new Map(), byNameGame: new Map(), byKey: new Map(), globByGroup: new Map(), files: 0, unreadable: 0, definitions: 0, ms: 0 };
+    const idx = { byGuid: new Map(), byName: new Map(), byGuidGame: new Map(), byNameGame: new Map(), byKey: new Map(), globByGroup: new Map(), local: new Map(), objdsByFile: new Map(), files: 0, unreadable: 0, definitions: 0, localDefinitions: 0, ms: 0 };
     const files = this._allFiles();
     for (let i = 0; i < files.length; i++) {
       this._indexFile(idx, files[i]);
@@ -267,6 +301,7 @@ class ActionCatalog {
     try { pk = readPackage(f); } catch { idx.unreadable++; return; }
     idx.files++;
     const inDownloads = this._label(f).startsWith('Downloads/');
+    const local = new Map(); // the tables and the semi-global of this file, when it keeps to the group 0xFFFFFFFF
     try {
       for (const r of pk.res) {
         if (r.type === OBJD) {
@@ -275,15 +310,23 @@ class ActionCatalog {
           if (d.length < 0x70) continue;
           const rec = { file: f, group: r.group, inst: r.inst, name: T.cstr(d, 0, 64).s, guid: d.readUInt32LE(0x5C) >>> 0 };
           idx.definitions++;
+          if (r.group === LOCAL_GROUP) idx.localDefinitions++;
           idx.byGuid.set(rec.guid, rec); // a later file overrides an earlier one with the same GUID
           idx.byName.set(rec.name, rec);
+          if (!idx.objdsByFile.has(f)) idx.objdsByFile.set(f, []);
+          idx.objdsByFile.get(f).push(rec);
           if (!inDownloads) { idx.byGuidGame.set(rec.guid, rec); idx.byNameGame.set(rec.name, rec); }
         } else if (r.type === TTAB || r.type === TTAS) {
-          idx.byKey.set(`${r.type}:${r.group}:${r.inst}`, { file: f, group: r.group, inst: r.inst });
+          const rec = { file: f, group: r.group, inst: r.inst };
+          if (r.group === LOCAL_GROUP) local.set(`${r.type}:${r.inst}`, rec);
+          else idx.byKey.set(`${r.type}:${r.group}:${r.inst}`, rec);
         } else if (r.type === GLOB) {
-          idx.globByGroup.set(r.group, { file: f, group: r.group, inst: r.inst });
+          const rec = { file: f, group: r.group, inst: r.inst };
+          if (r.group === LOCAL_GROUP) local.set(`${GLOB}`, rec);
+          else idx.globByGroup.set(r.group, rec);
         }
       }
+      if (local.size) idx.local.set(f, local);
     } finally {
       close(pk);
     }
@@ -302,14 +345,44 @@ class ActionCatalog {
     }
   }
 
+  // Where the tables and the semi-global of a definition are found: in its own package when the definition
+  // lives in the group 0xFFFFFFFF, else by (group, instance) over every package, the one read last winning.
+  _tablesOf(rec, idx) {
+    const local = rec.group === LOCAL_GROUP ? (idx.local.get(rec.file) || new Map()) : null;
+    return {
+      table: (type, inst) => (local ? local.get(`${type}:${inst}`) : idx.byKey.get(`${type}:${rec.group}:${inst}`)),
+      glob: local ? local.get(`${GLOB}`) : idx.globByGroup.get(rec.group),
+    };
+  }
+
+  // The lines of the tiles of a multi-tile object, each table read in the tile's own right
+  _menusOfTiles(parts, idx) {
+    const seen = new Set(), actions = [];
+    for (const part of parts) {
+      const d = this._body(part, OBJD);
+      if (!d || d.length < 0x70) continue;
+      const inst = d.readUInt16LE(0x4E);
+      const tables = this._tablesOf(part, idx);
+      const tbRec = tables.table(TTAB, inst), taRec = tables.table(TTAS, inst);
+      const tb = tbRec ? this._body(tbRec, TTAB) : null, ta = taRec ? this._body(taRec, TTAS) : null;
+      if (!tb || !ta) continue;
+      for (const a of this._extractActions(tb, ta, this._testIsGlobal(tbRec, part.group, HIDE_MENU))) {
+        const key = `${a.action_id}:${a.name}`;
+        if (!seen.has(key)) { seen.add(key); actions.push(a); }
+      }
+    }
+    return actions;
+  }
+
   _resultFor(rec, idx) {
     const d = this._body(rec, OBJD);
     if (!d || d.length < 0x70) return null;
     const objName = T.cstr(d, 0, 64).s;
     const ttabInst = d.readUInt16LE(0x4E);
     const guid = d.readUInt32LE(0x5C) >>> 0;
+    const tables = this._tablesOf(rec, idx);
     let semiGlobal = null;
-    const gl = idx.globByGroup.get(rec.group);
+    const gl = tables.glob;
     if (gl) {
       const body = this._body(gl, GLOB);
       if (body) { try { semiGlobal = T.decGLOB(body).semi; } catch { /* ignore */ } }
@@ -326,11 +399,22 @@ class ActionCatalog {
       actions: [],
     };
 
-    const tbRec = idx.byKey.get(`${TTAB}:${rec.group}:${ttabInst}`);
-    const taRec = idx.byKey.get(`${TTAS}:${rec.group}:${ttabInst}`);
+    const tbRec = tables.table(TTAB, ttabInst);
+    const taRec = tables.table(TTAS, ttabInst);
     const tb = tbRec ? this._body(tbRec, TTAB) : null;
     const ta = taRec ? this._body(taRec, TTAS) : null;
     if (!tb || !ta) {
+      // a multi-tile object whose lead tile carries no table (0xFFFF): the game shows the menu of the tile that
+      // was clicked, so the lines of all its tiles ("Name - (x,y)") are given together
+      const parts = (idx.objdsByFile.get(rec.file) || []).filter(p => p !== rec && p.name.startsWith(`${objName} - (`));
+      const merged = this._menusOfTiles(parts, idx);
+      if (merged.length) {
+        result.actions = merged;
+        result.note = `The lead tile of this multi-tile object has no table of its own: these are the lines of its ${parts.length} tiles, and in the game the tile that is clicked decides which of them appear.`;
+        const familyHint = this._familyHint(semiGlobal);
+        if (familyHint) result.hint = familyHint;
+        return result;
+      }
       const sg = semiGlobal ? this.lookupSemiGlobal(semiGlobal) : null;
       if (sg) {
         result.actions = sg.actions;
@@ -416,8 +500,35 @@ class ActionCatalog {
       packagesRead: idx ? idx.files : null,
       packagesUnreadable: idx ? idx.unreadable : null,
       definitions: idx ? idx.definitions : null,
+      localDefinitions: idx ? idx.localDefinitions : null,
       builtInMs: idx ? idx.ms : null,
     };
+  }
+
+  // The global functions of the game (the BHAVs of the globals group), by name: about 1,400, read on the first
+  // call and kept. A later pack may bring a function again; the newest pack wins, as the game reads them.
+  // { list: [{ inst, name }] in the order of their numbers, byName: lower-case name -> the same }
+  async gameFunctions() {
+    if (this._functions) return this._functions;
+    const byInst = new Map();
+    for (const f of this._getGameFiles()) {
+      let pk;
+      try { pk = readPackage(f); } catch { continue; }
+      try {
+        for (const r of pk.res) {
+          if (r.type !== BHAV || r.group !== GLOBAL_GROUP || byInst.has(r.inst)) continue;
+          let name = '';
+          try { name = T.cstr(getBody(pk, r).data, 0, 64).s; } catch { continue; }
+          if (!name.trim()) continue;
+          byInst.set(r.inst, { inst: r.inst, name: name.trim() });
+        }
+      } finally {
+        close(pk);
+      }
+    }
+    const list = [...byInst.values()].sort((a, b) => a.inst - b.inst);
+    this._functions = { list, byName: new Map(list.map(f => [f.name.toLowerCase(), f])) };
+    return this._functions;
   }
 }
 

@@ -35,6 +35,13 @@ const PUSH_REFUSAL_REASONS = {
 // game's packages on 2026-12-21). It is a code, not a number of days; a young adult carries the adult's code.
 const LIFE_STAGES = { 1: 'baby', 2: 'toddler', 3: 'child', 16: 'teen', 19: 'adult', 51: 'elder' };
 
+// The zodiac sign of a Sim. PersonData "zodiac" (index 70 in the game's own table of names) holds the game's
+// code for it: one of the values of the game's table "Zodiac Sign" (1 to 13), and the game's text lists name
+// the signs in this order (Base\TSData\Res\Text\CAS.package, STR# 0x8A; UIText.package, STR# 0xA4 - read on
+// 2026-12-21): 1 Aries, 2 Taurus, ... 12 Pisces. The 13 is in the table and names no sign of the list.
+// SimPe's enum ZodiacSignes (MetaData.cs) numbers them the same way.
+const ZODIAC_SIGNS = ['Aries', 'Taurus', 'Gemini', 'Cancer', 'Leo', 'Virgo', 'Libra', 'Scorpio', 'Sagittarius', 'Capricorn', 'Aquarius', 'Pisces'];
+
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // state.txt is rewritten every 3 seconds while a lot is loaded; older than this means the game is not reporting.
@@ -97,6 +104,17 @@ function round2(n) {
   return n === null ? null : Math.round(n * 100) / 100;
 }
 
+// The queue line of state.txt is "<n> [<index>@<object>:<name> ...]": first the interaction that runs, then the
+// n that wait behind it; n = 0 and "?@?:?" means nothing runs and nothing waits.
+function queueLength(queueText) {
+  const m = /^(\d+)\s*\[/.exec(String(queueText || '').trim());
+  return m ? Number(m[1]) : null;
+}
+function somethingRunning(currentText) {
+  const c = String(currentText || '').trim();
+  return c !== '' && !/^\?@\?:\?/.test(c);
+}
+
 function parseLoc(locStr) {
   if (!locStr || locStr.startsWith('?')) return null;
   const parts = locStr.split(',');
@@ -124,15 +142,18 @@ const HOBBY_NAMES = {
   213: 'Music and Dance',
 };
 
+// The aspiration of a Sim is a flag of its person data 0x2E: read in play on 2026-12-22 by changing it with the game's own
+// "Aspiration - Cheat" and reading the wants it rolled (a teen and an adult): 1 pleasure, 2 romance, 4 fortune, 8 family,
+// 16 popularity, 32 knowledge; 64 is "grow up" (children, and what pets carry). 128 / 256 belong to the later packs.
 const ASPIRATION_NAMES = {
-  1: 'Romance',
-  2: 'Family',
+  1: 'Pleasure',
+  2: 'Romance',
   4: 'Fortune',
-  8: 'Popularity',
-  16: 'Knowledge',
-  32: 'Family/Fortune/Pleasure',
+  8: 'Family',
+  16: 'Popularity',
+  32: 'Knowledge',
   64: 'Grow Up',
-  128: 'Pleasure',
+  128: 'Pleasure (128)',
   256: 'Grilled Cheese',
 };
 
@@ -280,6 +301,9 @@ class BridgeClient {
           // "Person Age" is the code of the stage of life (LIFE_STAGES), not a number of days
           lifeStage: LIFE_STAGES[parseNum(kv['Person Age'])] || null,
           ageDaysLeft: parseNum(kv['Age Days Left']),
+          // the game's code for the zodiac sign (1 Aries ... 12 Pisces, see ZODIAC_SIGNS) and its name
+          zodiac: parseNum(kv['zodiac']),
+          zodiacSign: ZODIAC_SIGNS[parseNum(kv['zodiac']) - 1] || null,
           gender: parseNum(kv['Gender(0=male/1=female)']) === 1 ? 'female' : 'male',
           species: parseNum(kv['Species']),
           aspirationMask: parseNum(kv['Aspiration']),
@@ -296,6 +320,9 @@ class BridgeClient {
           location: parseLoc(kv['loc']),
           currentInteraction: kv['current'] || '',
           queue: kv['queue'] || '',
+          // how many interactions wait behind the running one, and whether the Sim has nothing to do at all
+          queueLength: queueLength(kv['queue']),
+          idle: queueLength(kv['queue']) === 0 && !somethingRunning(kv['current']),
           motives: {
             Energy: round2(parseNum(kv['Energy'])),
             Comfort: round2(parseNum(kv['Comfort'])),
@@ -583,4 +610,4 @@ class BridgeClient {
   }
 }
 
-module.exports = { BridgeClient, MOTIVE_MAP, LIFE_STAGES, stampCommand, unstampCommand };
+module.exports = { BridgeClient, MOTIVE_MAP, LIFE_STAGES, ZODIAC_SIGNS, stampCommand, unstampCommand, queueLength };

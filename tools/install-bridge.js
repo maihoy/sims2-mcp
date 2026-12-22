@@ -19,6 +19,8 @@ const FILES = [
   [['bridge', 'zz_runner.lua'], path.join('Lua', 'zz_runner.lua')],
   [['bridge', 'scripts', 'zz_llm_probe.lua'], path.join('llm_bridge', 'scripts', 'zz_llm_probe.lua')],
   [['bridge', 'game_thread', 'zz_game_thread.lua'], path.join('llm_bridge', 'game_thread', 'zz_game_thread.lua')],
+  // loaded at every call by the tree "LLM Bridge - In Sim" of the controller package: runs in the script context of a Sim
+  [['bridge', 'game_thread', 'zz_in_sim.lua'], path.join('llm_bridge', 'game_thread', 'zz_in_sim.lua')],
 ];
 const PACKAGE = path.join('Downloads', 'llm_bridge_controller.package');
 

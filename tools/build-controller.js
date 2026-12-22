@@ -119,6 +119,10 @@ const attrAdd = (gt, attr) => expr(gt, ERROR, attr, 0x00, 0x03, 1, 0x07);      /
 // icon index 1.
 const PUSH = [0x00, 0x00, 0x01, 0x12, 0x00, 0x08, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01];
 
+// Primitive 0x1C "Run Tree by Name" that starts "LLM Bridge - In Sim" in the stack object's stack: the name is
+// entry 0 of the controller's own string table 0x12F (byte 2 = 0x08: a private name, semi-global trees not searched),
+// type 1 = run in the stack object's stack. As in the game's own "Run in Object's Stack" (0x115: 00 00 09 00 67 01).
+const IN_SIM_BY_NAME = [0x00, 0x00, 0x08, 0x00, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const trees = [
   { inst: 0x1000, name: 'Function - Init', t: tree('Function - Init', [setCategory()], 0, 0) },
   { inst: 0x1002, name: 'Function - Load', t: tree('Function - Load', [setCategory()], 0, 0) },
@@ -131,12 +135,15 @@ const trees = [
   ], 4, 1) },
   // The loop. Attributes of the object tell from outside where the script is:
   //   attr 0 = loop counter, attr 1 = last poll (1 = command waiting, 2 = none), attr 2 = interactions pushed.
+  // (Unchanged since the first proven build. The package installed on 2026-12-22 at 11:46 carries a dead branch in
+  // this tree - instructions 5, 13 and 14 of it, "Temp 3 == -1 -> run a tree in the Sim's stack" - which the Lua
+  // never triggers; it jumped past the report call, and is not rebuilt. The Lua uses "Sub - In Sim Stack" by name.)
   { inst: 0x1001, name: 'Function - Main', t: tree('Function - Main', [
     callLit(0x0287, 1, 2, 0, 0, 0),                        // 0: Lot - Is CAS?   yes -> 1, no -> 2 (the loop)
     callLit(0x0118, 0, ERROR, 20000, 0, 0),                // 1: Idle 20000 ticks, then ask again (dormant in Create-A-Sim)
     callLit(0x0118, 3, ERROR, 30, 0, 0),                   // 2: loop start: Idle 30 ticks (1 sim-minute)
     attrAdd(4, 0),                                         // 3: My attr 0 += 1
-    { op: 0x7E, gt: 5, gf: 10, b: lua([MY_ID, LIT0, LIT0]) },            // 4: poll; TRUE = Push waiting in Temp 1..7
+    { op: 0x7E, gt: 5, gf: 10, b: lua([MY_ID, LIT0, LIT0]) },            // 4: poll; TRUE = a command waiting in Temp 1..7
     attrSet(6, 1, 1),                                      // 5: My attr 1 := 1
     callOwner(0x1003, 7, 8, [TEMP4, TEMP5, TEMP6, TEMP7]), // 6: Sub - Push With Params (Temp 4..7 -> Param 0..3)
     attrAdd(9, 2),                                         // 7: My attr 2 += 1 (pushed)
@@ -145,8 +152,48 @@ const trees = [
     attrSet(2, 1, 2),                                      // 10: My attr 1 := 2 (no command); back to loop start
     { op: 0x7E, gt: 2, gf: 2, b: lua([MY_ID, LIT7, TEMP4]) },            // 11: report the result; back to loop start
   ], 0, 0) },
+  // A tree run from Lua (RunTree) runs as the controller: "My" in it is the controller. The trees of the game that
+  // change a Sim itself (Vampire - Become Vampire, Pregnancy - Make Pregnant, ...) read My, so from the controller
+  // they answer false and do nothing. This helper hands the call to the Sim (the main tree does the same from its
+  // poll, which is what the Lua uses: a private tree of this package was not found by name on 2026-12-22).
+  { inst: 0x1004, name: 'Sub - In Sim Stack', t: tree('Sub - In Sim Stack', [
+    expr(1, ERROR, 0, 0x0A, 0x05, 0, 0x09),                 // 0: Stack Object ID := Param 0 (the Sim)
+    { op: 0x1C, gt: TRUE, gf: FALSE, b: IN_SIM_BY_NAME },   // 1: run "LLM Bridge - In Sim" in the Sim's stack
+  ], 1, 0) },
+  // Diagnostic: a private tree that is always true - tells "a private tree found by name" from "not found"
+  { inst: 0x1005, name: 'Sub - Always True', t: tree('Sub - Always True', [
+    expr(TRUE, ERROR, 0, 0x08, 0x05, 1, 0x07),              // 0: Temp 0 := 1; true
+  ], 0, 0) },
 ];
-
+// The tree that is started in the Sim's stack. It runs in the script context of the Sim, so the LUA primitive in it
+// runs Lua with the Sim as the running object (GetRunningObjectId() is the Sim, and RunTree from there has My = Sim).
+// The LUA primitive runs the text of its string table entry as a script (the controller's "LLM" entry works so).
+// The Sim looks the name up in its own, then its semi-global (PersonGlobals), then the global trees: one and the same
+// tree is put into PersonGlobals and into the global group, so that it is found whichever of them the game searches.
+// The numbers are low on purpose. The first build (2026-12-22 11:14) had 0x7F00 / 0x7F02 and the game did not find
+// them (GetString gave an empty string, RunTree by name false), while mods that add global trees keep to
+// 0x676..0xA2A; 0x67C..0x6FF were free in every package of this game, and PersonGlobals' own trees end at 0x25BF.
+const GLOBAL = 0x7FD46CD0, PERSON = 0x7F01EC29;
+const IN_SIM_STR = 0x6F0, IN_SIM_GLOBAL = 0x6F1, IN_SIM_PERSON = 0x25C0, NAMED_TREE_STR = 0x12F, IN_SIM_NAME = 'LLM Bridge - In Sim';
+// "LLM Bridge - In Sim" ends true whatever the primitive does: an error of it is written by its own script
+// (in_sim_result.txt) and must not become a script error of the Sim. The LUA primitive reads global STR# 0x6F0
+// entry 0 and runs its text as a script.
+const inSimTree = tree(IN_SIM_NAME, [
+  { op: 0x7E, gt: TRUE, gf: TRUE, b: [IN_SIM_STR & 255, IN_SIM_STR >> 8, 0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+], 0, 0);
+const inSimStub = [
+  '-- LLM: run in the script context of a Sim. The tree "LLM Bridge - In Sim" (llm_bridge_controller.package) is started',
+  '-- there by "Controller - LLM Bridge", so the Sim is the running object: RunTree(name, id, ...) from here runs a tree',
+  '-- with My = the Sim. The work is in zz_in_sim.lua, loaded at every call so that it can be changed while the game runs.',
+  'local ok, err = pcall(function()',
+  '\tlocal f, e = loadstring(ReadFile(GetUserDirectory() .. "/llm_bridge/game_thread/zz_in_sim.lua") or "")',
+  '\tif f == nil then error(e or "compile error") end',
+  '\tf()',
+  'end)',
+  'if not ok then',
+  '\tpcall(function() WriteFile(GetUserDirectory() .. "/llm_bridge/in_sim_result.txt", "0|error|" .. tostring(err) .. "\\nEND\\n") end)',
+  'end',
+].join('\n');
 // ---------- the Lua stub stored in the package ----------
 const stub = [
   '-- LLM: called by the script of "Controller - LLM Bridge" through the LUA primitive.',
@@ -161,13 +208,16 @@ const stub = [
   '\tpcall(function() WriteFile(GetUserDirectory() .. "/llm_bridge/thread_error.txt", tostring(err) .. "\\n") end)',
   'end',
 ].join('\n');
-function strLua(entryName, note) {
+// A string table of the game's plain format: 64-byte name, 0xFFFD, number of entries, then per entry a used byte
+// (1), the text and the note, both null-terminated.
+function strTable(tableName, entryName, note) {
   const b = Buffer.alloc(64 + 4 + 1 + entryName.length + 1 + note.length + 1, 0);
-  b.write('Lua Scripts', 0, 'latin1');
+  b.write(tableName, 0, 'latin1');
   b.writeUInt16LE(0xFFFD, 64); b.writeUInt16LE(1, 66); b[68] = 1;
   b.write(entryName, 69, 'latin1'); b.write(note, 69 + entryName.length + 1, 'latin1');
   return b;
 }
+function strLua(entryName, note) { return strTable('Lua Scripts', entryName, note); }
 
 // ---------- the stock object ----------
 const gameRoot = findGameRoot();
@@ -254,6 +304,43 @@ if (check) {
   console.log(`GUID 0x${guid.toString(16).toUpperCase()} is free (${packages} packages searched)${earlierCopy ? `; an earlier build of this controller is in ${earlierCopy}` : ''}`);
 }
 
+// ---------- the instances we add must be free: a clash would replace a resource of the game or of a mod ----------
+// (the same walk as for the GUID: the game's objects packages, then everything of Downloads)
+const IN_SIM_RES = [[GLOBAL, IN_SIM_GLOBAL, BHAV, 'tree'], [GLOBAL, IN_SIM_STR, STR, 'string table'], [PERSON, IN_SIM_PERSON, BHAV, 'tree']];
+const hex4 = v => '0x' + v.toString(16).toUpperCase().padStart(4, '0');
+{
+  let clashFile = null, clash = null, searched = 0;
+  const look = f => {
+    if (clash) return;
+    let q; try { q = readPackage(f); } catch (err) { return; }
+    searched++;
+    try {
+      // an earlier build of this same controller is not a clash: it carries our tree with our name
+      const ownTree = q.res.find(x => x.type === BHAV && x.group === GLOBAL && x.inst === IN_SIM_GLOBAL);
+      if (ownTree && getBody(q, ownTree).data.subarray(0, IN_SIM_NAME.length).toString('latin1') === IN_SIM_NAME) return;
+      for (const [group, inst, type, what] of IN_SIM_RES) {
+        const r = q.res.find(x => x.group === group && x.inst === inst && (x.type === type || x.typeStr === type));
+        if (!r) continue;
+        clashFile = f; clash = `${what} ${r.typeStr} ${hex4(inst)} of group ${'0x' + (group >>> 0).toString(16).toUpperCase()}`; break;
+      }
+    } finally { close(q); }
+  };
+  const walk = p => {
+    if (clash || !fs.existsSync(p)) return;
+    for (const e of fs.readdirSync(p)) {
+      if (clash) return;
+      const f = path.join(p, e);
+      let isDir = false; try { isDir = fs.statSync(f).isDirectory(); } catch (err) { continue; }
+      if (isDir) { if (!/^(Support|__Installer)$/.test(e)) walk(f); continue; }
+      if (/\.package$/i.test(e)) look(f);
+    }
+  };
+  for (const ep of fs.readdirSync(gameRoot)) { const f = path.join(gameRoot, ep, 'TSData', 'Res', 'Objects', 'objects.package'); if (fs.existsSync(f)) look(f); }
+  walk(path.join(userDir(), 'Downloads'));
+  if (clash) { console.log(`Already used by another file: ${clash} in ${clashFile} - nothing is written. Choose other numbers.`); process.exit(2); }
+  console.log(`the added instances are free (${searched} packages searched): tree ${hex4(IN_SIM_GLOBAL)} and string table ${hex4(IN_SIM_STR)} of the global group, tree ${hex4(IN_SIM_PERSON)} of PersonGlobals`);
+}
+
 // GLOB: 64-byte header, then the length of the semi-global group name (one byte) and the name itself.
 const glob = Buffer.alloc(64 + 1 + STOCK_SEMI_GLOBAL.length, 0);
 glob[64] = STOCK_SEMI_GLOBAL.length;
@@ -265,7 +352,13 @@ const entries = [
   { type: NREF, group: LOCAL, inst: 0x41A7, data: nref },
   { type: GLOB, group: LOCAL, inst: 0x1, data: glob },
   { type: STR, group: LOCAL, inst: 0x130, data: strLua('LLM', stub) },
+  { type: STR, group: LOCAL, inst: NAMED_TREE_STR, data: strTable('Call Named Tree prim string set', IN_SIM_NAME, '') },
   ...trees.map(x => ({ type: BHAV, group: LOCAL, inst: x.inst, data: x.t })),
+  // the tree that runs in the Sim's own context (in both groups a Sim looks names up in) and the string table its
+  // LUA primitive reads
+  { type: BHAV, group: GLOBAL, inst: IN_SIM_GLOBAL, data: inSimTree },
+  { type: BHAV, group: PERSON, inst: IN_SIM_PERSON, data: inSimTree },
+  { type: STR, group: GLOBAL, inst: IN_SIM_STR, data: strTable('Lua Scripts', 'LLM', inSimStub) },
 ];
 fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
 const r = writePackage(out, entries);

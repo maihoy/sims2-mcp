@@ -2,6 +2,7 @@
 // server does (take-back, sweep), and what the bridge scripts in the game do with a stamped command that grew
 // old (the same rule, put into the pretend game). Runs the real MCP server (stdio) against a temporary bridge
 // folder. Never touches the real bridge folder.
+// Along the way: wait (lets time pass and sends nothing) and safe mode (refuses before anything is written).
 // usage: node mcp_hazard_test.js <mcpDir> <liveBridgeDir> <workDir>
 'use strict';
 const fs = require('fs');
@@ -33,8 +34,8 @@ const brief = (o, n) => { const s = typeof o === 'string' ? o : JSON.stringify(o
 // ---------- A, B, C, D, F, G through the real server ----------
 let child, buf = '', nextId = 1, stderr = '', stopping = false;
 const pending = new Map();
-function start() {
-  child = spawn(process.execPath, [path.join(mcpDir, 'server.js')], { env: { ...process.env, SIMS2_BRIDGE_DIR: tmp }, stdio: ['pipe', 'pipe', 'pipe'] });
+function start(extraEnv) {
+  child = spawn(process.execPath, [path.join(mcpDir, 'server.js')], { env: { ...process.env, SIMS2_BRIDGE_DIR: tmp, ...(extraEnv || {}) }, stdio: ['pipe', 'pipe', 'pipe'] });
   buf = ''; stderr = ''; stopping = false;
   child.stderr.on('data', d => { stderr += String(d); });
   child.on('exit', (code, sig) => { console.log(`  (server pid ${child.pid} went away: code ${code}, signal ${sig}${stopping ? ', expected' : ', UNEXPECTED'})` + (stderr.trim() ? '\n  stderr: ' + brief(stderr.trim(), 400) : '')); });
@@ -51,14 +52,15 @@ function start() {
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'hazard', version: '0' } } }) + '\n');
   pending.set(nextId - 1, () => {});
 }
-function tool(name, args) {
+function rpc(method, params) {
   const id = nextId++;
   return new Promise(resolve => {
     pending.set(id, resolve);
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args || {} } }) + '\n');
-    setTimeout(() => { if (pending.has(id)) { pending.delete(id); resolve({ timeout: true }); } }, 8000);
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    setTimeout(() => { if (pending.has(id)) { pending.delete(id); resolve({ timeout: true }); } }, 15000).unref();
   });
 }
+function tool(name, args) { return rpc('tools/call', { name, arguments: args || {} }); }
 const text = res => res && res.result && res.result.content && res.result.content[0] ? res.result.content[0].text : JSON.stringify(res);
 const isErr = res => Boolean(res && res.result && res.result.isError);
 const stop = () => {
@@ -165,6 +167,82 @@ console.log('=== A. leftovers from an earlier session are thrown away, not sent 
   check('fast', Date.now() - t < 4000, `${Date.now() - t} ms`);
   check('the answers name the command without its stamp', !/@\d+\|/.test(text(okNote) + text(okPush) + text(okGlob)), brief(text(okPush), 120));
 
+  console.log('=== D3. wait lets time pass without polling, and sends nothing to the game ===');
+  writeState(false, 0);
+  game.ran.length = 0;
+  t = Date.now();
+  const w1 = st(await tool('wait', { seconds: 2 }));
+  check('wait 2 s -> "timeout" after about 2 s, with a summary of the controllable Sims only', w1.ok === true && w1.reason === 'timeout' && w1.waitedSeconds >= 2 && Date.now() - t < 5000 && w1.sims.some(s => s.id === SIM) && !w1.sims.some(s => s.id === NPC) && 'lowestMotive' in w1.sims[0] && 'idle' in w1.sims[0] && w1.clock && typeof w1.clock.paused === 'boolean', brief({ reason: w1.reason, waitedSeconds: w1.waitedSeconds, sims: w1.sims.map(s => `${s.id} idle=${s.idle} low=${JSON.stringify(s.lowestMotive)}`) }, 220));
+  // a controllable Sim made idle in the report: queue 0 and nothing running (the line of the first controllable
+  // Sim of the sample has its queue and current fields rewritten, current being the last field of the line)
+  const idleState = liveState.split(/\r?\n/).map(l => l.startsWith(`SIM ${SIM} |`) ? l.replace(/queue=[^|]*\| current=[^|]*$/, 'queue=0 [?@?:?] | current=?@?:?') : l).join('\n');
+  if (idleState !== liveState) {
+    fs.writeFileSync(f('state.txt'), idleState.replace(/paused \S+/, 'paused 0')); age(f('state.txt'), 0);	// unpaused, as the game runs
+    const simI = new BridgeClient(tmp).getState().sims.find(s => s.id === SIM);
+    t = Date.now();
+    const wI = st(await tool('wait', { seconds: 20, sim_id: SIM }));
+    check('a Sim made idle in the report reads idle, and waiting for them -> "idle", but never during the first 4 seconds (the state may be 3 s old)', simI && simI.idle === true && wI.ok === true && wI.reason === 'idle' && Date.now() - t >= 4000 && Date.now() - t < 7000, `${((Date.now() - t) / 1000).toFixed(1)} s`);
+  } else check('wait for a Sim who is idle -> "idle" (skipped: the report has no line of the controllable Sim)', true, 'skipped');
+  const simBusy = (st0.sims || []).find(s => s.controllable && s.idle === false);
+  if (simBusy) {
+    writeState(false, 0);
+    t = Date.now();
+    const wB = st(await tool('wait', { seconds: 2, sim_id: simBusy.id }));
+    check('wait for a Sim who is busy -> the whole time ("timeout")', wB.ok === true && wB.reason === 'timeout' && Date.now() - t >= 2000 && Date.now() - t < 5000, `${((Date.now() - t) / 1000).toFixed(1)} s`);
+  }
+  let lowest = null;
+  for (const s of st0.sims || []) if (s.controllable) for (const m of ['Hunger', 'Energy', 'Bladder', 'Hygiene', 'Comfort', 'Social', 'Fun', 'Environment']) { const v = s.motives[m]; if (typeof v === 'number' && (!lowest || v < lowest.value)) lowest = { id: s.id, motive: m, value: v }; }
+  if (lowest && lowest.value <= 99) {
+    writeState(false, 0);
+    t = Date.now();
+    const wL = st(await tool('wait', { seconds: 30, stop_on_low: lowest.value + 1 }));
+    check('wait with stop_on_low -> "low" at once, naming the Sim and the need', wL.ok === true && wL.reason === 'low' && wL.trigger && wL.trigger.sim_id === lowest.id && wL.trigger.motive === lowest.motive && wL.trigger.value === lowest.value && Date.now() - t < 1500, brief(wL.trigger, 120) + `  (${Date.now() - t} ms)`);
+  } else check('wait with stop_on_low -> "low" (skipped: every need of every controllable Sim is 100)', true, 'skipped');
+  writeState(true, 0);
+  t = Date.now();
+  const wP = st(await tool('wait', { seconds: 30 }));
+  check('wait while the game is paused -> "paused" at once (nothing will change)', wP.ok === true && wP.reason === 'paused' && Date.now() - t < 1500, `${Date.now() - t} ms`);
+  writeState(false, 0);
+  const wX = await tool('wait', { seconds: 30, sim_id: 999999 });
+  check('wait for a Sim who is not on the lot -> clean error', isErr(wX) && /not on the lot/.test(text(wX)), brief(text(wX), 120));
+  const wAway = await (async () => { writeState(false, 60); const r = st(await tool('wait', { seconds: 30 })); writeState(false, 0); return r; })();
+  check('wait with the game away (state.txt a minute old) -> "not_running" at once', wAway.ok === true && wAway.reason === 'not_running' && wAway.gameRunning === false, brief(wAway.reason, 60));
+  check('all of it sent nothing to the game', game.ran.length === 0 && empty('command.txt') && empty('queue.txt'), `${game.ran.length} commands run`);
+
+  console.log('=== D4. cheats without cheat objects: console cheats by name, fields of a Sim, Grow Up ===');
+  game.ran.length = 0;
+  const cm = await tool('cheat', { name: 'money', value: 500 });
+  check('cheat money 500 -> Cheat|familyFunds <family> +500 to the console, the funds read again', !isErr(cm) && /Cheat\|familyFunds \S+ \+500/.test(text(cm)) && /"funds"/.test(text(cm)), brief(text(cm), 170));
+  writeState(false, 0);   // the tool waits up to 7 s for the funds to change (the pretend game does not change them)
+  const cm2 = await tool('cheat', { name: 'money', value: -200 });
+  check('cheat money -200 -> familyFunds <family> -200', !isErr(cm2) && /Cheat\|familyFunds \S+ -200/.test(text(cm2)), brief(text(cm2), 120));
+  const cmm = await tool('cheat', { name: 'max_motives' });
+  check('cheat max_motives -> Cheat|maxMotives', !isErr(cmm) && /Cheat\|maxMotives/.test(text(cmm)), brief(text(cmm), 120));
+  const cag = await tool('cheat', { name: 'aging', value: false });
+  check('cheat aging false -> Cheat|aging off', !isErr(cag) && /Cheat\|aging off/.test(text(cag)), brief(text(cag), 120));
+  const cap = await tool('cheat', { name: 'aspiration_points', value: 500 });
+  check('a cheat for the selected Sim names the Sim it acts on', !isErr(cap) && /Cheat\|aspirationPoints 500/.test(text(cap)) && /"actsOn"/.test(text(cap)), brief(text(cap), 170));
+  game.ran.length = 0;
+  const cbad = await tool('cheat', { name: 'slow_motion', value: 9 });
+  const cbad2 = await tool('cheat', { name: 'motive_decay', value: 'perhaps' });
+  check('a wrong value is refused before anything reaches the game', isErr(cbad) && isErr(cbad2) && game.ran.length === 0, brief(text(cbad), 90) + ' | ' + brief(text(cbad2), 90));
+  const sd = await tool('set_sim_data', { sim_id: SIM, field: 'Cooking Skill', value: 800 });
+  check('set_sim_data -> SetPData|sim|Cooking Skill|800 in the game thread', !isErr(sd) && new RegExp('SetPData\\|' + SIM + '\\|Cooking Skill\\|800').test(text(sd)), brief(text(sd), 140));
+  const sd2 = await tool('set_sim_data', { sim_id: SIM, field: 'personality nice', value: 1000 });
+  check('... the field in any case, with the name the game gives it', !isErr(sd2) && new RegExp('SetPData\\|' + SIM + '\\|Personality Nice\\|1000').test(text(sd2)), brief(text(sd2), 140));
+  const sdBad = await tool('set_sim_data', { sim_id: SIM, field: 'Person Age', value: 3 });
+  const sdRange = await tool('set_sim_data', { sim_id: SIM, field: 'Body Skill', value: 1001 });
+  const sdOther = await tool('set_sim_data', { sim_id: NPC || 999999, field: 'Body Skill', value: 100 });
+  check('... refused for a field that would break the Sim, for a value out of range, and for a Sim who is not controllable', isErr(sdBad) && isErr(sdRange) && isErr(sdOther), brief(text(sdBad), 80) + ' | ' + brief(text(sdRange), 80));
+  if (simC.lifeStage === 'elder') check('age_up -> refused for an elder (their "Grow Up" is death)', true, `skipped: the controllable Sim of the sample is an elder`);
+  else {
+    game.ran.length = 0;
+    const au = await tool('age_up', { sim_id: SIM });
+    check('age_up -> the Sim\'s own "Grow Up" (229) pushed on the Sim', !isErr(au) && new RegExp('Push\\|' + SIM + '\\|' + SIM + '\\|229\\b').test(text(au)) && game.ran.some(a => a.command.indexOf(`Push|${SIM}|${SIM}|229`) === 0), brief(text(au), 170));
+    const auElder = await tool('age_up', { sim_id: (st0.sims || []).find(s => s.controllable && s.lifeStage === 'elder' && s.id !== SIM) ? ((st0.sims || []).find(s => s.controllable && s.lifeStage === 'elder' && s.id !== SIM)).id : 999999 });
+    check('age_up for an elder, or for a Sim who is not on the lot -> refused', isErr(auElder), brief(text(auElder), 120));
+  }
+
   console.log('=== D2. the list of objects: a snapshot a minute old is asked for again by itself ===');
   age(f('objects.txt'), 60);
   game.ran.length = 0;
@@ -189,11 +267,14 @@ console.log('=== A. leftovers from an earlier session are thrown away, not sent 
   // what the flags of a line say about the Sim (SimPE's reading of the TTAB flags): a push the pie menu would not
   // offer to that Sim is queued all the same - the pretend game says yes - and the answer says so
   writeState(false, 0);
-  const notFor = { baby: 139, toddler: 139, child: 97, teen: 114, adult: 256, elder: 256 }[simC.lifeStage];
-  if (notFor) {
-    const odd = await tool('push_interaction', { sim_id: SIM, object_id: SIM, action_id: notFor });
-    check('a push the pie menu does not offer to this Sim (by the flags of the line) is answered with a note that says so', !isErr(odd) && /"note": "Queued, although/.test(text(odd)) && /flagged for/.test(text(odd)) && new RegExp('Push\\|' + SIM + '\\|' + SIM + '\\|' + notFor + '\\b').test(text(odd)), brief(text(odd), 320));
-  } else check('a push the pie menu does not offer to this Sim -> a note (skipped: the stage of life of the Sim is not known)', true, `skipped (lifeStage ${simC.lifeStage})`);
+  // The line is taken from the table in force, for a package in Downloads may change the flags (the teen-romance
+  // package of this game offers engagement and marriage to teens)
+  const simMenu = st(await tool('get_object_actions', { object_id: SIM }));
+  const notForLine = (simMenu.actions || []).find(a => Array.isArray(a.ages) && a.ages.length > 0 && !a.ages.includes(simC.lifeStage) && !a.hidden && !a.debug_only && !a.unnamed);
+  if (notForLine) {
+    const odd = await tool('push_interaction', { sim_id: SIM, object_id: SIM, action_id: notForLine.action_id });
+    check('a push the pie menu does not offer to this Sim (by the flags of the line) is answered with a note that says so', !isErr(odd) && /"note": "Queued, although/.test(text(odd)) && /flagged for/.test(text(odd)) && new RegExp('Push\\|' + SIM + '\\|' + SIM + '\\|' + notForLine.action_id + '\\b').test(text(odd)), `${notForLine.action_id} "${notForLine.name.trim()}" [${notForLine.ages.join(',')}] for a ${simC.lifeStage}; ` + brief(text(odd), 200));
+  } else check('a push the pie menu does not offer to this Sim -> a note (skipped: every line of this menu is flagged for this Sim)', true, `skipped (lifeStage ${simC.lifeStage}, ${(simMenu.actions || []).length} lines)`);
   game.stop(); game = null;
 
   console.log('=== E. the game stops answering half-way: the command is taken back after the timeout ===');
@@ -268,6 +349,95 @@ console.log('=== A. leftovers from an earlier session are thrown away, not sent 
   check('... and for the state of the action catalog', status2.actionCatalog && typeof status2.actionCatalog.ready === 'boolean', brief(status2.actionCatalog, 120));
   await stop();
   if (game) { game.stop(); game = null; }
+
+  console.log('=== S. safe mode (SIMS2_SAFE_MODE=1): cheats, needs and teleporting are not offered; the rest works as before ===');
+  const EXPECTED_SAFE = ['get_game_state', 'wait', 'get_sim_wants', 'get_sim_memories', 'list_objects', 'get_object_actions', 'push_interaction', 'cancel_interaction', 'cancel_current_interaction', 'set_global', 'get_global', 'show_notification', 'bridge_status', 'list_game_functions'];
+  writeState(false, 0);
+  gameOn();
+  start({ SIMS2_SAFE_MODE: '1' });
+  await tool('get_game_state');
+  const listSafe = await rpc('tools/list', {});
+  const namesSafe = (listSafe.result && listSafe.result.tools || []).map(x => x.name);
+  const HIDDEN_SAFE = ['run_cheat', 'cheat', 'set_motive', 'teleport_object', 'set_sim_data', 'set_relationship', 'cheat_sim', 'age_up'];
+  check(`tools/list names ${EXPECTED_SAFE.length} tools: without ${HIDDEN_SAFE.join(', ')}, with push_interaction, wait and show_notification`, namesSafe.length === EXPECTED_SAFE.length && HIDDEN_SAFE.every(n => !namesSafe.includes(n)) && ['push_interaction', 'wait', 'show_notification', 'set_global', 'get_object_actions', 'list_game_functions'].every(n => namesSafe.includes(n)), namesSafe.join(','));
+  game.ran.length = 0;
+  for (const [name, args] of [['run_cheat', { command: 'kaching' }], ['cheat', { name: 'max_motives' }], ['set_motive', { sim_id: SIM, motive: 'Hunger', value: 50 }], ['teleport_object', { object_id: SIM, x: 4, y: 7, level: 0 }], ['set_sim_data', { sim_id: SIM, field: 'Cooking Skill', value: 1000 }], ['age_up', { sim_id: SIM }], ['set_global', { name: 'Hour', value: 12 }], ['set_global', { name: '30', value: 0 }]]) {
+    const r = await tool(name, args);
+    check(`${name} ${JSON.stringify(args)} -> refused by safe mode, nothing sent`, isErr(r) && /safe mode/.test(text(r)) && game.ran.length === 0, brief(text(r), 110));
+  }
+  const g1 = await tool('set_global', { name: 'Speed', value: 1 });
+  const g2 = await tool('set_global', { name: 'Free Will', value: 1 });
+  check('set_global still takes "Free Will" and "Speed"', !isErr(g1) && !isErr(g2) && /pong/.test(text(g1)) && /pong/.test(text(g2)), brief(text(g1), 80));
+  const hasGame = Boolean(require(path.join(mcpDir, '..', 'tools', 'paths.js')).findGameRoot());
+  if (hasGame) {
+    const dbgSafe = st(await tool('get_object_actions', { object_id: SIM, include_debug: true, query: 'Teach To|Toss In Air' }));
+    check('get_object_actions leaves the starred lines out even with include_debug, and says so', Array.isArray(dbgSafe.actions) && dbgSafe.actions.length > 0 && dbgSafe.actions.every(a => a.debug_only !== true) && /safe mode/.test(dbgSafe.safeMode), brief(dbgSafe.actions.map(a => `${a.action_id}=${a.name.trim()}`), 160));
+    game.ran.length = 0;
+    const pDebug = await tool('push_interaction', { sim_id: SIM, object_id: SIM, action_id: 124 });
+    check('pushing a starred line (124 *Toss In Air) -> refused by safe mode, nothing sent', isErr(pDebug) && /debug line/.test(text(pDebug)) && game.ran.length === 0, brief(text(pDebug), 170));
+  } else console.log('  (the starred lines are not checked: the game was not found on this computer)');
+  game.ran.length = 0;
+  const pPlain = await tool('push_interaction', { sim_id: SIM, object_id: OBJ, action_id: 0 });
+  check('an ordinary pie-menu line is still queued', !isErr(pPlain) && new RegExp('Push\\|' + SIM + '\\|' + OBJ + '\\|0').test(text(pPlain)), brief(text(pPlain), 120));
+  const statusS = st(await tool('bridge_status'));
+  check('bridge_status says that safe mode is on, and what it does not allow', statusS.safeMode && statusS.safeMode.on === true && statusS.safeMode.notOffered.join(',') === HIDDEN_SAFE.concat('run_game_function').join(',') && statusS.safeMode.globals.join(',') === 'Free Will,Speed', brief(statusS.safeMode, 190));
+  check('... that no cheat is offered, and that game functions are switched off', Array.isArray(statusS.cheats) && statusS.cheats.length === 0 && statusS.gameFunctions === false, brief({ cheats: statusS.cheats, gameFunctions: statusS.gameFunctions }));
+  await stop();
+
+  console.log('=== T. the server started for game functions: run_game_function is offered, checked and sent ===');
+  writeState(false, 0);
+  gameOn();
+  start({ SIMS2_ALLOW_GAME_FUNCTIONS: '1' });
+  await tool('get_game_state');
+  const listT = await rpc('tools/list', {});
+  check('tools/list offers run_game_function', listT.result.tools.some(t => t.name === 'run_game_function') && listT.result.tools.length === EXPECTED_SAFE.length + HIDDEN_SAFE.length + 1, `${listT.result.tools.length} tools`);
+  const otherSim = (st0.sims || []).find(s => s.id !== SIM) || { id: OBJ };
+  game.ran.length = 0;
+  const rf = await tool('run_game_function', { name: 'Soc&Rel: Adjust LTR to Other Sim', object_id: SIM, p0: 10, p1: 1, p2: otherSim.id });
+  check('a recipe: adjust LTR -> RunTree|Soc&Rel: Adjust LTR to Other Sim|sim|10|1|other|0, in the game thread', !isErr(rf) && new RegExp('RunTree\\|Soc&Rel: Adjust LTR to Other Sim\\|' + SIM + '\\|10\\|1\\|' + otherSim.id + '\\|0').test(text(rf)) && game.ran.some(a => a.command === `RunTree|Soc&Rel: Adjust LTR to Other Sim|${SIM}|10|1|${otherSim.id}|0`), brief(text(rf), 170));
+  const rf4 = await tool('run_game_function', { name: 'Soc&Rel: Adjust LTR From A->B w/ nIDs', object_id: SIM, p0: 10, p1: 1, p2: SIM, p3: otherSim.id });
+  check('the fourth parameter reaches the game (RunTree|...|p0|p1|p2|p3)', !isErr(rf4) && game.ran.some(a => a.command === `RunTree|Soc&Rel: Adjust LTR From A->B w/ nIDs|${SIM}|10|1|${SIM}|${otherSim.id}`), brief(text(rf4), 170));
+  const rf2 = await tool('run_game_function', { name: 'Long Term Aspiration - Modify Points', object_id: SIM, p0: 12345, p1: 30000 });
+  check('... a parameter left out is 0', !isErr(rf2) && new RegExp('\\|' + SIM + '\\|12345\\|30000\\|0').test(text(rf2)), brief(text(rf2), 150));
+  game.ran.length = 0;
+  const rfKill = await tool('run_game_function', { name: 'Kill Sim', object_id: SIM });
+  const rfNo = await tool('run_game_function', { name: 'No Such Function', object_id: SIM });
+  const rfVisitor = await tool('run_game_function', { name: 'Soc&Rel: Adjust LTR to Other Sim', object_id: (st0.sims || []).find(s => !s.controllable) ? (st0.sims || []).find(s => !s.controllable).id : 999999, p0: 1, p1: 1, p2: SIM });
+  check('refused, nothing sent: a function that kills, a name the game does not have, a Sim who is not controllable', isErr(rfKill) && isErr(rfNo) && isErr(rfVisitor) && game.ran.length === 0, brief(text(rfKill), 80) + ' | ' + brief(text(rfNo), 80));
+  game.ran.length = 0;
+  const rfSim = await tool('run_game_function', { name: 'Age - Am I an Elder?', object_id: SIM, as_sim: true });
+  check('as_sim -> RunTreeInSim|name|sim|p0..p3, the answer read from the Sim\'s context', !isErr(rfSim) && game.ran.some(a => a.command === `RunTreeInSim|Age - Am I an Elder?|${SIM}|0|0|0|0`) && /"mode": "as the Sim"/.test(text(rfSim)) && /did not run/.test(text(rfSim)), brief(text(rfSim), 170));
+  const rfObj = await tool('run_game_function', { name: 'Age - Am I an Elder?', object_id: OBJ, as_sim: true });
+  check('as_sim needs a Sim of the lot', isErr(rfObj), brief(text(rfObj), 120));
+  const simMe = (st0.sims || []).find(s => s.id === SIM), simOther = (st0.sims || []).find(s => s.id === otherSim.id);
+  game.ran.length = 0;
+  const rel = await tool('set_relationship', { sim_a: SIM, sim_b: otherSim.id, ltr: 80, str: 70, set: ['love'], clear: ['enemy'] });
+  check('set_relationship -> SetRel LTR, SetRel STR, RelFlag ...|1, RelFlag ...|0 by neighbor ids, in the game thread', !isErr(rel) && simOther && game.ran.some(a => a.command === `SetRel|${simMe.neighborId}|${simOther.neighborId}|LTR|80`) && game.ran.some(a => a.command === `SetRel|${simMe.neighborId}|${simOther.neighborId}|STR|70`) && game.ran.some(a => a.command === `RelFlag|${simMe.neighborId}|${simOther.neighborId}|Love|1`) && game.ran.some(a => a.command === `RelFlag|${simMe.neighborId}|${simOther.neighborId}|Enemy|0`), brief(text(rel), 170));
+  const relAway = await tool('set_relationship', { sim_a: SIM, neighbor_b: 4242, ltr: -50 });
+  const relBoth = await tool('set_relationship', { sim_a: SIM, sim_b: otherSim.id, neighbor_b: 4242, ltr: 10 });
+  const relNone = await tool('set_relationship', { sim_a: SIM, sim_b: otherSim.id });
+  const relRange = await tool('set_relationship', { sim_a: SIM, sim_b: otherSim.id, ltr: 101 });
+  const relMark = await tool('set_relationship', { sim_a: SIM, sim_b: otherSim.id, set: ['best_friend_forever'] });
+  check('set_relationship: a Sim elsewhere by neighbor id; refused: both or neither Sim B, nothing to do, out of range, an unknown mark', !isErr(relAway) && game.ran.some(a => a.command === `SetRel|${simMe.neighborId}|4242|LTR|-50`) && isErr(relBoth) && isErr(relNone) && isErr(relRange) && isErr(relMark), brief(text(relAway), 100) + ' | ' + brief(text(relMark), 100));
+  // cheat_sim: the lines of the cheat objects that change a Sim itself
+  const csTeen = (st0.sims || []).find(s => s.controllable && ['baby', 'toddler', 'child', 'teen'].includes(s.lifeStage));
+  const csAdult = (st0.sims || []).find(s => s.controllable && ['adult', 'elder'].includes(s.lifeStage));
+  const csZombieYoung = await tool('cheat_sim', { action: 'become_zombie', sim_id: csTeen ? csTeen.id : 999999 });
+  const csAspBad = await tool('cheat_sim', { action: 'set_aspiration', sim_id: SIM, value: 'fame' });
+  const csUnknown = await tool('cheat_sim', { action: 'fly', sim_id: SIM });
+  check('cheat_sim refuses: a zombie younger than an adult (seen in play: a broken panel), an unknown aspiration, an unknown action - nothing sent', isErr(csZombieYoung) && isErr(csAspBad) && isErr(csUnknown) && /adults and older/.test(text(csZombieYoung)) && /pleasure, romance/.test(text(csAspBad)), brief(text(csZombieYoung), 110));
+  game.ran.length = 0;
+  const csAsp = await tool('cheat_sim', { action: 'set_aspiration', sim_id: SIM, value: 'Knowledge' });
+  check('cheat_sim set_aspiration knowledge -> RunTreeInSim|Aspiration - Cheat|sim|6|<score>|0|0 in the Sim\'s context', !isErr(csAsp) && game.ran.some(a => a.command.startsWith(`RunTreeInSim|Aspiration - Cheat|${SIM}|6|`)), brief(text(csAsp), 150));
+  game.ran.length = 0;
+  const csVamp = await tool('cheat_sim', { action: csAdult ? 'become_vampire' : 'cure_vampire', sim_id: csAdult ? csAdult.id : SIM });
+  check('cheat_sim become_vampire -> RunTreeInSim|Vampire - Become Vampire|sim|0|0|0|0, then GetPFlag', !isErr(csVamp) && game.ran.some(a => a.command === `RunTreeInSim|Vampire - Become Vampire|${csAdult ? csAdult.id : SIM}|0|0|0|0`) && game.ran.some(a => a.command === `GetPFlag|${csAdult ? csAdult.id : SIM}|Vampire`), brief(text(csVamp), 150));
+  game.ran.length = 0;
+  const csCure = await tool('cheat_sim', { action: 'cure_zombie', sim_id: csAdult ? csAdult.id : SIM });
+  check('cheat_sim cure_zombie -> SetPFlag|sim|Is Zombie|0, then GetPFlag', !isErr(csCure) && game.ran.some(a => a.command === `SetPFlag|${csAdult ? csAdult.id : SIM}|Is Zombie|0`) && game.ran.some(a => a.command.startsWith(`GetPFlag|${csAdult ? csAdult.id : SIM}|Is Zombie`)), brief(text(csCure), 150));
+  const statusT = st(await tool('bridge_status'));
+  check('bridge_status says that game functions are allowed here', statusT.gameFunctions === true && statusT.cheats.includes('money'), brief({ gameFunctions: statusT.gameFunctions, cheats: statusT.cheats.length }));
+  await stop();
 
   console.log(bad ? `(${bad} FAILED)` : '(all passed)');
   process.exitCode = bad ? 1 : 0;
