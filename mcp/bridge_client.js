@@ -188,6 +188,8 @@ class BridgeClient {
     this._gcmdLock = Promise.resolve();
     this.discarded = [];          // stale commands that were thrown away instead of being left for the game
     this._pending = new Map();    // command file -> the command written last, to take it back if unanswered
+    this.threadAnswers = 0;       // answers of the game thread read since this client was made
+    this.lastThreadAnswerAt = 0;  // and when the last one was read (ms): the thread of the controller ran then
   }
 
   _file(name) {
@@ -476,6 +478,8 @@ class BridgeClient {
       const res = this._read(resFile);
       if (res !== null && res.includes('END') && this._mtime(resFile) >= started - 1000) {
         this._pending.delete(cmdFile);
+        // an answer of the game thread means its Lua ran to the end (a refusal in it is written by that Lua too)
+        if (cmdFile === 'queue.txt') { this.threadAnswers++; this.lastThreadAnswerAt = Date.now(); }
         return interpretAnswer(res.replace(/\r?\nEND\s*$/, '').trim());
       }
     }
@@ -516,6 +520,12 @@ class BridgeClient {
 
   objectsAgeMs() {
     return this._ageMs('objects.txt');
+  }
+
+  // when a report of the game was written (ms), null when there is no such file
+  writtenAt(name) {
+    const t = this._mtime(name);
+    return t ? t : null;
   }
 
   // What the bridge scripts say about their clock in state.txt ("bridge: clock os.time  command max age 15 s"):

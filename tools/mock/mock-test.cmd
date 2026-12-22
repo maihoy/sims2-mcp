@@ -17,7 +17,7 @@ dir /b /s "%WORK%\llm_bridge\scripts\*.lua" > "%WORK%\scripts.lst"
 
 echo === syntax (real Lua 5.0 compiler) ===
 set BAD=0
-for %%F in ("%WORK%\Lua\zz_runner.lua" "%HERE%run_mock.lua" "%HERE%gamethread_test.lua" "%WORK%\llm_bridge\scripts\*.lua") do (
+for %%F in ("%WORK%\Lua\zz_runner.lua" "%HERE%run_mock.lua" "%HERE%gamethread_test.lua" "%WORK%\llm_bridge\scripts\*.lua" "%WS%\bridge\game_thread\*.lua") do (
   "%LUAC%" -p "%%~fF" >nul 2>&1 && (echo   ok    %%~nxF) || (echo   BAD   %%~fF & "%LUAC%" -p "%%~fF" & set BAD=1)
 )
 if not "%BAD%"=="0" echo SYNTAX ERRORS - nothing was run & exit /b 1

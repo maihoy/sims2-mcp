@@ -362,6 +362,7 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   check('push_interaction for a Sim not on the lot is refused BEFORE anything is written', guard.result && guard.result.isError === true && /Refused/.test(textOf(guard)) && !fs.existsSync(path.join(tmp, 'queue.txt')), brief(textOf(guard), 140));
   const bs = dataOf(await tool('bridge_status'));
   check('bridge_status tells the clock of the bridge scripts (null while they do not report one) and the state of the action catalog', bs && ('commandClock' in bs) && (bs.commandClock === null || (bs.commandClock.clock && bs.commandClock.maxAgeSeconds > 0)) && bs.actionCatalog && bs.actionCatalog.ready === true && bs.actionCatalog.definitions > 10000, brief({ commandClock: bs.commandClock, actionCatalog: bs.actionCatalog }, 200));
+  check('... and threadError / lastThreadError, null without an error of the controller\'s thread', bs && bs.threadError === null && bs.lastThreadError === null, brief({ threadError: bs && bs.threadError, lastThreadError: bs && bs.lastThreadError }, 200));
   const badPush = await tool('push_interaction', { sim_id: 1, object_id: 1, action_id: '0' });
   check('push_interaction with a wrong type is refused', isErr(badPush) && /whole number/.test(textOf(badPush)));
   // the cheat tools: the console cheats by name, the fields of a Sim, the game functions by name
@@ -369,8 +370,14 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   check('run_game_function is switched off unless the server is started for it', isErr(cheatOff) && /switched off/.test(textOf(cheatOff)), brief(textOf(cheatOff), 120));
   const fns = dataOf(await tool('list_game_functions', { query: 'Pregnancy', limit: 40 }));
   check('list_game_functions names the global functions of the game, with the recipes', fns.total > 1000 && fns.matched > 5 && fns.functions.every(f => /pregnancy/i.test(f.name)) && fns.functions.some(f => f.name === 'Pregnancy - Make Pregnant') && Array.isArray(fns.recipes) && fns.recipes.length >= 4, `${fns.total} functions, ${fns.matched} match: ` + brief(fns.functions.map(f => f.name), 200));
-  const fnsKill = dataOf(await tool('list_game_functions', { query: 'Kill', limit: 40 }));
-  check('... and marks the functions that kill or delete as refused', fnsKill.functions.length > 0 && fnsKill.functions.every(f => f.refused), brief(fnsKill.functions.map(f => f.name), 160));
+  const fnsKill = dataOf(await tool('list_game_functions', { query: 'Kill', limit: 400 }));
+  // the query is a substring, case-insensitive: "Skill" is among these names too, and is not refused (whole words)
+  check('... and marks the functions that kill or delete as refused', fnsKill.functions.some(f => f.name === 'Kill Sim' && f.refused) && fnsKill.functions.filter(f => /\bkill/i.test(f.name)).length >= 3 && fnsKill.functions.filter(f => /\bkill/i.test(f.name)).every(f => f.refused), brief(fnsKill.functions.filter(f => f.refused).map(f => f.name), 200));
+  // the keywords of that refusal are whole words: as a part of a word "kill" refused every "Skill - ..." function (2026-12-22)
+  const notRefused = (res, names) => names.every(n => res.functions.some(f => f.name === n && !f.refused));
+  const fnsSkill = dataOf(await tool('list_game_functions', { query: 'Skill', limit: 400 }));
+  const fnsBreak = dataOf(await tool('list_game_functions', { query: 'Break', limit: 40 }));
+  check('... by whole words: the "Skill - ..." functions are not refused for "kill", "Marriage - Break Up" and "Want Satisfy - Object Breaks" not for "break", "Break - Increment" is', notRefused(fnsSkill, ['Skill - Start', 'Skill - End', 'Skill Check - Linear Ramp', 'Get in Temp 0 - Personality Skill Bonus', 'Toddler - Get Skill Level', 'Witch - Adjust Skill (NID)']) && notRefused(fnsBreak, ['Marriage - Break Up', 'Want Satisfy - Object Breaks']) && fnsBreak.functions.some(f => f.name === 'Break - Increment' && f.refused), `${fnsSkill.functions.length} with "Skill", ${fnsSkill.functions.filter(f => f.refused).length} refused (for another word); with "Break": ` + brief(fnsBreak.functions.map(f => `${f.name}${f.refused ? ' [refused]' : ''}`), 220));
   const cheatVal = await tool('cheat', { name: 'set_hour', value: 30 });
   check('cheat with a value out of range is refused before anything is sent', isErr(cheatVal) && /from 0 to 23/.test(textOf(cheatVal)), brief(textOf(cheatVal), 110));
   const cheatName = await tool('cheat', { name: 'no_such_cheat' });

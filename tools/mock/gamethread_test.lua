@@ -16,7 +16,6 @@ function ReadFile(p) return readAll(p) or '' end
 function WriteFile(p, s) writeAll(p, s) end
 function GetObjectData(id, field) return 2 end
 ObjData = { ['primitive result'] = 1 }
-function RunTree(name, a, b, c, d) RUNS = RUNS + 1; return true end
 function ExecuteCommand(c) table.insert(CHEATS, c) end
 CachedPerson = { new = function(id) return { setMotive = function() end } end }
 -- simulator globals as the game keeps them: an array of shorts by index; index beyond 59 (0x3B) is a game error
@@ -31,6 +30,26 @@ NOW = 1800000000
 os.time = function() return NOW end
 
 local bridge = work .. '/llm_bridge'
+-- RunTree as the game has it here: "Sub - In Sim Stack" starts a tree in the stack of the Sim given as the third
+-- argument, where (in the game) the LUA primitive runs zz_in_sim.lua: it answers in in_sim_result.txt with the
+-- stamp of the request, the running object (the Sim) and the tree's true. Any other tree is counted.
+INSIMS = 0
+-- RunTree as the game has it here: "Sub - In Sim Stack" starts a tree in the stack of the Sim given as the third
+-- argument, where (in the game) the LUA primitive runs zz_in_sim.lua: it answers in in_sim_result.txt with the
+-- stamp of the request, the running object (the Sim) and the tree's true. Any other tree is counted.
+-- The object manager knows the objects and Sims the commands below name; any other id is not on the lot.
+ON_LOT = { [325] = true, [352] = true, [173] = true, [201] = true, [400] = true, [353] = true, [401] = true }
+GlobalObjManager = { verifyObjectId = function(self, id) return ON_LOT[id] or false end }
+function RunTree(name, a, b, c, d)
+	if name == 'Sub - In Sim Stack' then
+		INSIMS = INSIMS + 1
+		local req = readAll(bridge .. '/in_sim_request.txt') or ''
+		writeAll(bridge .. '/in_sim_result.txt', string.sub(req, 1, (string.find(req, '|') or 1) - 1) .. '|' .. tostring(b) .. '|true\nEND\n')
+		return true
+	end
+	RUNS = RUNS + 1
+	return true
+end
 local function run() local f = assert(loadfile(script)); RET = nil; f(); return RET end
 local function squash(p) return (string.gsub(string.gsub(readAll(p) or '', '%s+', ' '), '%s+$', '')) end	-- Lua 5.0: no "s:gsub(...)", only string.gsub(s, ...)
 local bad = 0
@@ -125,6 +144,30 @@ expect('guard: unselectable Sim refused', run(), false)
 writeAll(bridge .. '/queue.txt', 'SetPData|353|33|1\n')
 run()
 expect('guard: SetPData on NPC refused', (string.find(squash(bridge .. '/queue_result.txt'), 'SetPData refused', 1, true) ~= nil), true)
+-- a tree run AS THE SIM (RunTreeInSim): the request goes to the Sim through "Sub - In Sim Stack", the answer comes
+-- back with the stamp of the request. A visitor may be the Sim (that is how Selectable: Set and Move In - Normal
+-- make it join the household), a technical NPC may not: one that gets a portrait breaks.
+INSIMS, RUNS = 0, 0
+writeAll(bridge .. '/queue.txt', 'RunTreeInSim|Selectable: Set|400|400|0|0|0\n')
+run()
+expect('in sim: a visitor -> the tree starts in the Sim\'s stack', INSIMS, 1)
+expect('in sim: the request: stamp, no GUID, the tree, the Sim, four parameters', squash(bridge .. '/in_sim_request.txt'), '1|0|Selectable: Set|400|400|0|0|0')
+expect('in sim: the answer', squash(bridge .. '/queue_result.txt'), 'command: RunTreeInSim|Selectable: Set|400|400|0|0|0 result: RunTreeInSim Selectable: Set as 400 -> ok; in sim: 1|400|true END')
+writeAll(bridge .. '/queue.txt', 'RunTreeInSim|Selectable: Set|353|353|0|0|0\n')
+run()
+expect('in sim: a technical NPC is refused, nothing starts in its stack', INSIMS, 1)
+expect('in sim: ... and the answer says why', (string.find(squash(bridge .. '/queue_result.txt'), 'result: RunTreeInSim Selectable: Set as 353 -> refused: technical NPC (PersonType=2, NPCType=0, MotivesStatic=1) END', 1, true) ~= nil), true)
+writeAll(bridge .. '/queue.txt', 'RunTreeInSim|Cure Vampirism|325|0|0|0|0|2411682807\n')
+run()
+expect('in sim: with a GUID the request carries it', squash(bridge .. '/in_sim_request.txt'), '2|2411682807|Cure Vampirism|325|0|0|0|0')
+writeAll(bridge .. '/queue.txt', 'RunTreeInSim|Selectable: Set|400|400\n')
+run()
+expect('in sim: fewer than four parameters -> unknown command, nothing starts', INSIMS, 2)
+expect('in sim: ... its answer', squash(bridge .. '/queue_result.txt'), 'command: RunTreeInSim|Selectable: Set|400|400 result: unknown command END')
+writeAll(bridge .. '/queue.txt', 'RunTreeInSim|Selectable: Set|999|999|0|0|0\n')
+run()
+expect('in sim: an id that is not on the lot -> refused, nothing starts', INSIMS, 2)
+expect('in sim: ... its answer', squash(bridge .. '/queue_result.txt'), 'command: RunTreeInSim|Selectable: Set|999|999|0|0|0 result: RunTreeInSim Selectable: Set as 999 -> refused: not an object of the lot END')
 -- commands with a stamp: "@<seconds>|<command>". The controller polls only while the game runs, so a command can
 -- wait for hours; one older than 30 s is refused and never reaches Push.
 local function stamped(c, secondsAgo) return '@' .. (NOW - (secondsAgo or 0)) .. '|' .. c end

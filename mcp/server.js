@@ -134,8 +134,13 @@ function simDataField(name) {
   return SIM_DATA_FIELDS.find(f => f.field.toLowerCase() === wanted) || null;
 }
 
-// Game functions a cheater may not run by name, whatever the player says: they kill, break or delete.
-const GAME_FUNCTION_NEVER = /kill|death|die\b|dying|delete|remove|electroc|drown|starv|satellite|flies|fright|disease|old age|fire\b|burn|break| demolish|purge|wipe|reset lot/i;
+// Game functions a cheater may not run by name, whatever the player says: they kill, break or delete. Every
+// keyword is a whole word. As a mere part of a word "kill" refused every "Skill - ..." function of the game
+// (found on 2026-12-22: of the 1,404 names 70 were refused, 27 of them for "Skill"). "Break Up" ends a
+// marriage, not an object: "Marriage - Break Up" is allowed. What is refused is still generous - the questions
+// about death and electrocution, "Club - Remove From Club" - for a name is all the server sees of a function.
+const GAME_FUNCTION_NEVER = /\bkill|\bdeath\b|\bdie\b|\bdying\b|\bdelete|\bremove|\belectroc|\bdrown|\bstarv|\bsatellite|\bflies\b|\bfright|\bdisease|\bold age\b|\bfire\b|\bburn|\bbreak\b(?!\s+up\b)|\bdemolish|\bpurge|\bwipe\b|\breset lot\b/i;
+const GAME_FUNCTION_REFUSED = 'refused by its name: it speaks of killing, breaking or deleting';
 
 // true / false from what a model may send
 function onOff(value, label) {
@@ -175,7 +180,7 @@ catalog.warmUp();
 
 const SERVER_INFO = {
   name: 'sims2-mcp',
-  version: '0.6.0',
+  version: '0.6.1',
 };
 
 // The list of objects is a snapshot the game wrote when the lot was loaded or when somebody last asked for it.
@@ -429,7 +434,7 @@ const TOOLS = [
   },
   {
     name: 'cheat_sim',
-    description: 'The lines of the Sim Manipulator / InSIMenator that change a Sim itself, without the object - each action is the game\'s own doing (its trees, its potions), run in the Sim\'s own script context. Actions: become_vampire / cure_vampire (teens and older: skin and clothes change, the cure is the game\'s potion and writes the memory), become_witch / cure_witch (adults), become_plantsim / cure_plantsim (adults and elders only: a younger Sim gets a broken panel), become_zombie / cure_zombie (adults and elders only; the walk of a zombie), become_werewolf / cure_werewolf (the Sim turns into a wolf with the night); make_selectable / make_unselectable (a visitor gets a portrait and can be given orders), move_in (a visitor joins the household and brings their funds); set_aspiration (pleasure, romance, fortune, family, popularity, knowledge - the game\'s own change, with new wants). value = the aspiration for set_aspiration. Vampires burn in the sun. Needs the controller package of 2026-12-22 or later (the answer says so). Not offered while safe mode is on.',
+    description: 'The lines of the Sim Manipulator / InSIMenator that change a Sim itself, without the object - each action is the game\'s own doing (its trees, its potions), run in the Sim\'s own script context. Actions: become_vampire / cure_vampire (teens and older: skin and clothes change, the cure is the game\'s potion and writes the memory), become_witch / cure_witch (adults), become_plantsim / cure_plantsim (adults and elders only: a younger Sim gets a broken panel), become_zombie / cure_zombie (adults and elders only; the walk of a zombie), become_werewolf / cure_werewolf (the Sim turns into a wolf with the night); make_selectable / make_unselectable (a portrait in the panel: for a visitor that is all it is until move_in, for the Sim still belongs to another family), move_in (a visitor joins the household and brings their funds); all three refused for a technical NPC - the maid, a delivery, a ghost - which would break. set_aspiration (pleasure, romance, fortune, family, popularity, knowledge - the game\'s own change, with new wants). value = the aspiration for set_aspiration. Vampires burn in the sun. Needs the controller package of 2026-12-22 or later (the answer says so). Not offered while safe mode is on.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -502,7 +507,7 @@ const TOOLS = [
   },
   {
     name: 'bridge_status',
-    description: 'Check bridge health, controller object loop counters (attributes 0..2), the stale-command protection of both sides (commandClock: the clock the bridge scripts in the game have; staleCommandsDiscarded: leftovers thrown away here), the state of the action catalog, and optionally hot-reload Lua bridge scripts.',
+    description: 'Check bridge health, controller object loop counters (attributes 0..2), the stale-command protection of both sides (commandClock: the clock the bridge scripts in the game have; staleCommandsDiscarded: leftovers thrown away here), the state of the action catalog, and optionally hot-reload Lua bridge scripts. threadError is an error of the controller\'s thread that is not over - nothing of the game thread has answered since it was written, and the Ping this look sends was not answered either; an error the thread has run past since is lastThreadError with recovered: true.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -636,6 +641,10 @@ async function objectsNow(mode = 'auto') {
   return { data: bridge.getObjects(), refreshed: r.ok && !r.skipped, refreshError: r.ok ? null : r.error };
 }
 
+// bridge_status asks the controller's thread with a Ping whether it still fails (threadErrorNow): how long to
+// wait for that answer. The controller polls about once a second of unpaused game time; 25 s is for a command
+// that is to run, this is only a look.
+const THREAD_PING_SECONDS = 10;
 // The lowest of a Sim's needs, for the summary of wait
 function lowestMotive(sim) {
   let lowest = null;
@@ -710,11 +719,15 @@ async function waitGame(args = {}) {
 }
 
 // Runs a tree in the script context of a Sim (My = the Sim) through the controller (zz_game_thread.lua, zz_in_sim.lua):
-// the answer comes from in_sim_result.txt. guid > 0: the tree is a private one of the object type with that GUID.
+// the answer comes from in_sim_result.txt. params: up to four; the controller takes exactly four, so the rest is 0
+// (a command with fewer was "unknown command" to it: until 2026-12-22 move_in sent one parameter and cure_plantsim
+// two steps with one and with two - found without the game, by the hazard test's stand-in for the controller).
+// guid > 0: the tree is a private one of the object type with that GUID.
 async function runTreeInSim(name, simId, params, guid, simName) {
   const resultFile = path.join(bridge.dir, 'in_sim_result.txt');
   const readResult = () => (fs.existsSync(resultFile) ? fs.readFileSync(resultFile, 'utf8').replace(/\s*END\s*$/, '') : '');
-  const cmd = `RunTreeInSim|${name}|${simId}|${params.join('|')}${guid ? `|${guid}` : ''}`;
+  const four = [0, 0, 0, 0].map((zero, i) => (params && params[i]) || zero);
+  const cmd = `RunTreeInSim|${name}|${simId}|${four.join('|')}${guid ? `|${guid}` : ''}`;
   const parse = text => /^(\d+)\|([^|]*)\|(.*)$/.exec(String(text || '').trim());
   let last = null, attempts = 0, why = '';
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -723,6 +736,10 @@ async function runTreeInSim(name, simId, params, guid, simName) {
     const res = await bridge.sendGameThreadCmd(cmd, 25);
     if (!res.ok) return { ok: false, command: cmd, attempts, error: res.reason || res.error || 'no answer from the controller', raw: res.raw };
     last = res;
+    // refused by the controller before anything ran in the Sim's context (a technical NPC, an object that is not
+    // on the lot any more): that is not a busy Sim, so it is not tried again
+    const refused = /-> refused: ([^\n]*)/.exec(String(res.raw || ''));
+    if (refused) return { ok: false, command: cmd, attempts, refused: refused[1], raw: res.raw, note: `Refused by the controller in the game: ${refused[1]}. Nothing ran in ${simName}'s context.` };
     const inSim = (/; in sim: ([^\n]*)/.exec(String(res.raw || '')) || [])[1] || '';
     let m = parse(inSim);
     if (!m) {
@@ -738,6 +755,28 @@ async function runTreeInSim(name, simId, params, guid, simName) {
   }
   const old = /rebuild/.test(why);
   return { ok: false, command: cmd, attempts, raw: last && last.raw, note: old ? 'The controller package of this game cannot run a tree in a Sim\'s context: rebuild it with tools\\build-controller.js (2026-12-22 or later) and restart the game.' : `${simName} did not run "${name}" (${attempts} ${attempts === 1 ? 'try' : 'tries'}): ${why || 'no answer from the Sim\'s context'}. A Sim in the middle of something can refuse: wait until it is idle and try again.` };
+}
+
+// The latest error of the controller's thread, for bridge_status. The package of the controller writes
+// thread_error.txt when its Lua throws (the command of that tick is never answered), and the file stays until
+// the next error - so by itself it says nothing about now: the thread may have run a hundred commands since.
+// What proves that it runs is an answer of the game thread read after the file was written: a command this
+// server sent, or the Ping this look sends when there was none. An error that is over is given as
+// lastThreadError; threadError is what is not over, or could not be verified.
+async function threadErrorNow() {
+  const text = (bridge.readRaw('thread_error.txt') || '').trim();
+  if (!text) return { threadError: null, lastThreadError: null };
+  const writtenAt = bridge.writtenAt('thread_error.txt');
+  if (!writtenAt) return { threadError: null, lastThreadError: null };
+  const base = { text, at: new Date(writtenAt).toISOString(), ageSeconds: Math.max(0, Math.round((Date.now() - writtenAt) / 100) / 10) };
+  if (bridge.lastThreadAnswerAt > writtenAt) {
+    return { threadError: null, lastThreadError: { ...base, recovered: true, note: 'A command of the game thread was answered after this error was written: the thread of the controller runs again.' } };
+  }
+  const ping = await bridge.sendGameThreadCmd('Ping', THREAD_PING_SECONDS);
+  if (ping.ok) return { threadError: null, lastThreadError: { ...base, recovered: true, note: 'A Ping was answered just now: the thread of the controller runs again.' } };
+  // nothing proved: say why (the game is paused or away, the controller is missing, or nobody answered the Ping)
+  const why = ping.notSent ? String(ping.error || 'nothing was sent').replace(/^Refused, nothing was sent to the game: /, '').replace(/\.?\s*$/, '') : `a Ping was not answered within ${THREAD_PING_SECONDS} s`;
+  return { threadError: { ...base, ageSeconds: Math.max(0, Math.round((Date.now() - writtenAt) / 100) / 10), note: `Not known to be over: ${why}.` }, lastThreadError: base };
 }
 
 // What a Sim can be turned into, as the Sim Manipulator / InSIMenator do it: the game's own trees, run in the Sim's
@@ -1227,14 +1266,28 @@ async function handleTool(name, args = {}) {
         const isNow = /-> true/.test(flag);
         return okJson({ ok: isNow === (verb === 'become'), action, sim: sim.name, isNow, results, note: isNow === (verb === 'become') ? `${sim.name} is ${verb === 'become' ? 'now' : 'no longer'} a ${creature}.${creature === 'vampire' && verb === 'become' ? ' Vampires burn in the sun: keep the Sim indoors by day.' : ''}` : `${sim.name}: the steps were sent, but the game says ${flag}.` });
       }
+      // A technical NPC - the maid, a delivery, *NPC - Penguin, and the ghost of a dead Sim at its urn (seen on
+      // 2026-12-22 with Person Type 1) - is never made selectable or moved in: one that gets a portrait breaks.
+      // The controller's script refuses it a second time (RunTreeInSim for a technical NPC).
+      if (action === 'make_selectable' || action === 'make_unselectable' || action === 'move_in') {
+        if (sim.role === 'npc') return errText(`Refused, nothing was sent to the game: ${sim.name} is a technical NPC (Person Type=${sim.personType}, NPC Type=${sim.npcType}), not a Sim of a family. Making a technical NPC selectable, or moving it in, breaks it.`);
+      }
       if (action === 'make_selectable' || action === 'make_unselectable') {
         const r = await runTreeInSim(action === 'make_selectable' ? 'Selectable: Set' : 'Selectable: Unselect Sim', simId, [simId, 0, 0, 0], 0, sim.name);
-        return okJson({ ok: r.ok, action, sim: sim.name, ...(r.ok ? { ran: true, returned: r.returned, note: action === 'make_selectable' ? `${sim.name} is selectable now: a portrait in the panel, and the Sim takes orders. To join the household: move_in.` : `${sim.name} is not selectable any more.${sim.role === 'household' ? ' A member of the household without a portrait stays in the family.' : ''}` } : { note: r.note || r.error }) });
+        let note;
+        if (!r.ok) note = r.note || r.error;
+        else if (action === 'make_unselectable') note = `${sim.name} is not selectable any more.${sim.role === 'household' ? ' A member of the household without a portrait stays in the family.' : ''}`;
+        // the portrait alone changes nothing for a visitor: the Sim still belongs to another family, and the controller gives orders to the active family only
+        else note = sim.role === 'household_unselectable'
+          ? `${sim.name} has the portrait back: a member of the household, and the bridge gives it orders (get_game_state shows it controllable within 3 seconds).`
+          : `${sim.name} has a portrait in the panel now, but still belongs to another family (number ${sim.familyId}): the bridge gives the Sim no orders until move_in makes it a member of the household.`;
+        return okJson({ ok: r.ok, action, sim: sim.name, ...(r.ok ? { ran: true, returned: r.returned } : {}), note });
       }
       if (action === 'move_in') {
-        if (sim.role === 'household') return errText(`Refused, nothing was sent to the game: ${sim.name} is a member of the household already.`);
-        const results = await runSteps([...(sim.controllable ? [] : [{ tree: 'Selectable: Set', p: [simId] }]), { tree: 'Move In - Normal' }]);
-        return okJson({ ok: results.every(x => x.ran !== false), action, sim: sim.name, results, note: results.every(x => x.ran !== false) ? `"Move In - Normal" ran for ${sim.name}: the game moves the Sim into the household with the funds of the Sim's family. The next get_game_state shows the Sim as controllable.` : 'Not moved in.' });
+        if (st.family && sim.familyId === st.family.id) return errText(`Refused, nothing was sent to the game: ${sim.name} is a member of the household already.${sim.role === 'household_unselectable' ? ' For the portrait back: make_selectable.' : ''}`);
+        const results = await runSteps([{ tree: 'Selectable: Set', p: [simId, 0, 0, 0] }, { tree: 'Move In - Normal' }]);
+        const failed = results.find(x => x.ran === false);
+        return okJson({ ok: !failed, action, sim: sim.name, results, note: failed ? `Not moved in: "${failed.tree}" did not run - ${failed.note}` : `"Move In - Normal" ran for ${sim.name}: the game moves the Sim into the household with the funds of the Sim's family. The next get_game_state (3 seconds) shows the Sim as controllable.` });
       }
       if (action === 'set_aspiration') {
         const flagNo = ASPIRATIONS[String(args.value || '').trim().toLowerCase()];
@@ -1277,7 +1330,7 @@ async function handleTool(name, args = {}) {
       if (!ALLOW_GAME_FUNCTIONS) return errText('Refused, nothing was sent to the game: running game functions by name is switched off. Start the server with SIMS2_ALLOW_GAME_FUNCTIONS=1 (or --allow-functions) to allow it. From the controller\'s script thread, where this runs, it was tried in play on 2026-12-22 without a crash; the per-frame callback of the bridge is never used for it (it crashed the game twice).');
       const name = sanitizeArg(args.name);
       if (!name) return errText('Refused, nothing was sent to the game: "name" is needed - the name of a global function of the game (list_game_functions lists them).');
-      if (GAME_FUNCTION_NEVER.test(name)) return errText(`Refused, nothing was sent to the game: "${name}" is one of the functions that kill, break or delete. The server does not run those.`);
+      if (GAME_FUNCTION_NEVER.test(name)) return errText(`Refused, nothing was sent to the game: "${name}" is one of the functions that kill, break or delete - judged by its name, as a whole word. The server does not run those.`);
       const asSim = args.as_sim === true;
       // with a GUID the tree is a private one of that object type (the game's own cures are such): the game answers false when it has none
       let guid = 0;
@@ -1325,7 +1378,7 @@ async function handleTool(name, args = {}) {
         shown: Math.min(matched.length, limit),
         ...(ALLOW_GAME_FUNCTIONS ? {} : { note: 'run_game_function is switched off in this server (SIMS2_ALLOW_GAME_FUNCTIONS=1 or --allow-functions switches it on).' }),
         recipes: GAME_FUNCTION_RECIPES,
-        functions: matched.slice(0, limit).map(f => ({ id: `0x${f.inst.toString(16).toUpperCase()}`, name: f.name, ...(GAME_FUNCTION_NEVER.test(f.name) ? { refused: 'kills, breaks or deletes' } : {}) })),
+        functions: matched.slice(0, limit).map(f => ({ id: `0x${f.inst.toString(16).toUpperCase()}`, name: f.name, ...(GAME_FUNCTION_NEVER.test(f.name) ? { refused: GAME_FUNCTION_REFUSED } : {}) })),
       });
     }
 
@@ -1347,7 +1400,9 @@ async function handleTool(name, args = {}) {
       out.paused = st.clock ? st.clock.paused : null;
       out.freeWill = st.clock ? st.clock.freeWill : null;
       out.loader = (bridge.readRaw('loader.txt') || '').trim();
-      out.threadError = (bridge.readRaw('thread_error.txt') || '').trim() || null;
+      // threadError: an error of the controller's thread that is not over (nothing of the game thread answered
+      // since it was written, and a Ping is not answered now); one that is over is lastThreadError
+      Object.assign(out, await threadErrorNow());
       // both sides of the protection against a command left behind: the clock the scripts in the game have
       // (with one they refuse a command older than their limit themselves) and what was thrown away here
       out.commandClock = bridge.commandClock();

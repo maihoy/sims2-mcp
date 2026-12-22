@@ -20,7 +20,8 @@
 --                                     a tree run AS THE SIM (My = the Sim), through zz_in_sim.lua: the private tree
 --                                     "Sub - In Sim Stack" of the controller starts "LLM Bridge - In Sim" in the stack of
 --                                     the Sim (package of 2026-12-22). With a guid the tree is the one of that object type
---                                     (RunTreeWithGuid): e.g. "Cure Vampirism" of Potion - Vampire Cure, GUID 0x8F9CACF7
+--                                     (RunTreeWithGuid): e.g. "Cure Vampirism" of Potion - Vampire Cure, GUID 0x8F9CACF7.
+--                                     Refused for a technical NPC: "Selectable: Set" and the like would break it.
 --   Motive|sim|motive|value
 --   SetGlob|<name or index>|<value>   write a simulator global (table SimulatorGlobal, index 0..0x3B, checked by the game)
 --   GetGlob|<name or index>
@@ -54,6 +55,35 @@ local function controllerPackageNote()
 	return 'the controller package in Downloads has no tree "Sub - In Sim Stack" or "LLM Bridge - In Sim", or the game does not find them: rebuild it with tools\\build-controller.js (2026-12-22 or later) and restart the game'
 end
 
+-- one person data field of a Sim (0 when it cannot be read)
+local function personField(p)
+	return function(key)
+		local idx = PersonData[key]
+		if idx == nil then return 0 end
+		local ok, v = pcall(function() return p:getPersonData(idx) end)
+		if ok then return tonumber(v) or 0 end
+		return 0
+	end
+end
+
+-- What makes a Sim a technical NPC (e.g. *NPC - Penguin, delivery, maid, the ghost of a dead Sim at its urn), as
+-- text: "Person Type", "NPC Type" or "Motives Static?" other than 0. nil when it is not one.
+local function technicalWhy(pd)
+	local ptype, npct, mstat = pd("Person Type"), pd("NPC Type"), pd("Motives Static?")
+	if ptype ~= 0 or npct ~= 0 or mstat ~= 0 then
+		return "technical NPC (PersonType=" .. tostring(ptype) .. ", NPCType=" .. tostring(npct) .. ", MotivesStatic=" .. tostring(mstat) .. ")"
+	end
+	return nil
+end
+
+-- A technical NPC by its object id: why it is one, or nil - also when it cannot be told (no table, not a person)
+local function technicalNpc(simId)
+	if PersonData == nil then return nil end
+	local okp, p = pcall(CachedPerson.new, simId)
+	if not okp or p == nil then return nil end
+	return technicalWhy(personField(p))
+end
+
 -- Refuse controlling visitors, unselectable Sims, or technical NPCs (e.g. *NPC - Penguin, delivery, maid).
 local function checkControllable(simId)
 	if PersonData == nil or SimulatorGlobal == nil or SimulatorGlobal["Current Family"] == nil then
@@ -65,21 +95,11 @@ local function checkControllable(simId)
 	if activeFam <= 0 then return true, nil end
 	local okp, p = pcall(CachedPerson.new, simId)
 	if not okp or p == nil then return false, "not a person" end
-	local function pd(key)
-		local idx = PersonData[key]
-		if idx == nil then return 0 end
-		local ok, v = pcall(function() return p:getPersonData(idx) end)
-		if ok then return tonumber(v) or 0 end
-		return 0
-	end
+	local pd = personField(p)
+	local tech = technicalWhy(pd)
+	if tech ~= nil then return false, tech end
 	local fam = pd("family number")
-	local ptype = pd("Person Type")
 	local unsel = pd("Unselectable Sim")
-	local npct = pd("NPC Type")
-	local mstat = pd("Motives Static?")
-	if ptype ~= 0 or npct ~= 0 or mstat ~= 0 then
-		return false, "technical NPC (PersonType=" .. tostring(ptype) .. ", NPCType=" .. tostring(npct) .. ", MotivesStatic=" .. tostring(mstat) .. ")"
-	end
 	if fam ~= activeFam then
 		return false, "visitor/other family (family=" .. tostring(fam) .. ", active=" .. tostring(activeFam) .. ")"
 	end
@@ -274,13 +294,18 @@ elseif i9 ~= nil then
 	-- by name; a tree that package adds to the GLOBAL group is not found from the controller (RunTree by name: false),
 	-- while the Sim finds "LLM Bridge - In Sim" in its own scope (the package puts it into PersonGlobals as well).
 	-- The request and the answer go through two files.
+	-- A visitor may be the Sim here (that is how "Selectable: Set" and "Move In - Normal" make it join the
+	-- household); a technical NPC may not: with a portrait it breaks. The server refuses it first.
 	local sim = tonumber(isim)
 	local simOk = true
 	if GlobalObjManager ~= nil then
 		local ok1, v1 = pcall(function() return GlobalObjManager:verifyObjectId(sim) end)
 		if ok1 then simOk = (v1 ~= false and v1 ~= nil and v1 ~= 0 and v1 ~= "0") end
 	end
+	local tech = nil
+	if simOk then tech = technicalNpc(sim) end
 	if not simOk then result = "RunTreeInSim " .. iname .. " as " .. isim .. " -> refused: not an object of the lot"
+	elseif tech ~= nil then result = "RunTreeInSim " .. iname .. " as " .. isim .. " -> refused: " .. tech
 	else
 		LLM_IN_SIM_STAMP = (LLM_IN_SIM_STAMP or 0) + 1
 		local stamp = tostring(LLM_IN_SIM_STAMP)

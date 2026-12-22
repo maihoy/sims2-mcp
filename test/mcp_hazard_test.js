@@ -2,18 +2,21 @@
 // server does (take-back, sweep), and what the bridge scripts in the game do with a stamped command that grew
 // old (the same rule, put into the pretend game). Runs the real MCP server (stdio) against a temporary bridge
 // folder. Never touches the real bridge folder.
-// Along the way: wait (lets time pass and sends nothing) and safe mode (refuses before anything is written).
+// Along the way: wait (lets time pass and sends nothing) and safe mode (refuses before anything is written), the
+// cheat tools that run a tree as the Sim (cheat_sim for a visitor, an unselectable member, a technical NPC), and
+// what bridge_status makes of an old error of the controller's thread.
 // usage: node mcp_hazard_test.js <mcpDir> <liveBridgeDir> <workDir>
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const { fakeGame } = require('./fakegame');
+const { fakeGame, gameThreadAnswer } = require('./fakegame');
 
 // as on the command line they may be relative ("mcp"): every require and spawn below needs absolute paths
 const [mcpDir, liveBridge, work] = process.argv.slice(2).map(p => p && path.resolve(p));
 if (!mcpDir || !liveBridge || !work) { console.log('usage: node mcp_hazard_test.js <mcpDir> <liveBridgeDir> <workDir>'); process.exit(1); }
 const { BridgeClient } = require(path.join(mcpDir, 'bridge_client'));
+const { parseGuid } = require(path.join(mcpDir, 'catalog'));
 
 const tmp = path.join(work, 'mcphazard');
 fs.rmSync(tmp, { recursive: true, force: true });
@@ -52,12 +55,12 @@ function start(extraEnv) {
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'hazard', version: '0' } } }) + '\n');
   pending.set(nextId - 1, () => {});
 }
-function rpc(method, params) {
+function rpc(method, params, ms = 15000) {
   const id = nextId++;
   return new Promise(resolve => {
     pending.set(id, resolve);
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-    setTimeout(() => { if (pending.has(id)) { pending.delete(id); resolve({ timeout: true }); } }, 15000).unref();
+    setTimeout(() => { if (pending.has(id)) { pending.delete(id); resolve({ timeout: true }); } }, ms).unref();
   });
 }
 function tool(name, args) { return rpc('tools/call', { name, arguments: args || {} }); }
@@ -406,7 +409,8 @@ console.log('=== A. leftovers from an earlier session are thrown away, not sent 
   check('refused, nothing sent: a function that kills, a name the game does not have, a Sim who is not controllable', isErr(rfKill) && isErr(rfNo) && isErr(rfVisitor) && game.ran.length === 0, brief(text(rfKill), 80) + ' | ' + brief(text(rfNo), 80));
   game.ran.length = 0;
   const rfSim = await tool('run_game_function', { name: 'Age - Am I an Elder?', object_id: SIM, as_sim: true });
-  check('as_sim -> RunTreeInSim|name|sim|p0..p3, the answer read from the Sim\'s context', !isErr(rfSim) && game.ran.some(a => a.command === `RunTreeInSim|Age - Am I an Elder?|${SIM}|0|0|0|0`) && /"mode": "as the Sim"/.test(text(rfSim)) && /did not run/.test(text(rfSim)), brief(text(rfSim), 170));
+  const rfSimD = st(rfSim);
+  check('as_sim -> RunTreeInSim|name|sim|p0..p3 (four parameters), answered from the Sim\'s context', !isErr(rfSim) && game.ran.some(a => a.command === `RunTreeInSim|Age - Am I an Elder?|${SIM}|0|0|0|0`) && /"mode": "as the Sim"/.test(text(rfSim)) && rfSimD.ok === true && rfSimD.returned === 'true', brief(text(rfSim), 170));
   const rfObj = await tool('run_game_function', { name: 'Age - Am I an Elder?', object_id: OBJ, as_sim: true });
   check('as_sim needs a Sim of the lot', isErr(rfObj), brief(text(rfObj), 120));
   const simMe = (st0.sims || []).find(s => s.id === SIM), simOther = (st0.sims || []).find(s => s.id === otherSim.id);
@@ -437,6 +441,105 @@ console.log('=== A. leftovers from an earlier session are thrown away, not sent 
   check('cheat_sim cure_zombie -> SetPFlag|sim|Is Zombie|0, then GetPFlag', !isErr(csCure) && game.ran.some(a => a.command === `SetPFlag|${csAdult ? csAdult.id : SIM}|Is Zombie|0`) && game.ran.some(a => a.command.startsWith(`GetPFlag|${csAdult ? csAdult.id : SIM}|Is Zombie`)), brief(text(csCure), 150));
   const statusT = st(await tool('bridge_status'));
   check('bridge_status says that game functions are allowed here', statusT.gameFunctions === true && statusT.cheats.includes('money'), brief({ gameFunctions: statusT.gameFunctions, cheats: statusT.cheats.length }));
+  await stop();
+
+  console.log('=== U. cheat_sim for a visitor, a member without a portrait and a technical NPC; a tree as the Sim always with four parameters ===');
+  // three Sims made from the line of the controllable one: a visitor of another family, a technical NPC (Person Type 1:
+  // the ghost of a dead Sim at its urn had it on 2026-12-22), and a member of the household without a portrait
+  const baseLine = liveState.split(/\r?\n/).find(l => l.startsWith(`SIM ${SIM} |`));
+  const simMade = (id, changes) => `SIM ${id} | ` + baseLine.replace(/^SIM \d+ \| /, '').split(' | ')
+    .filter(p => !Object.keys(changes).some(k => p.startsWith(k + '=')))
+    .concat(Object.entries(changes).map(([k, v]) => `${k}=${v}`)).join(' | ');
+  const VIS = SIM + 100000, GHOST = SIM + 200000, UNS = SIM + 300000;
+  const madeState = liveState.replace(/^sims: /m, [simMade(VIS, { 'family number': 77, 'neighbor id': 777001 }), simMade(GHOST, { 'family number': 0, 'Person Type': 1, 'neighbor id': 777002 }), simMade(UNS, { 'Unselectable Sim': 1 })].join('\n') + '\nsims: ');
+  // the pretend game does not rewrite state.txt: it is written young before every call
+  const writeMade = paused => { fs.writeFileSync(f('state.txt'), madeState.replace(/paused \S+/, paused ? 'paused 1' : 'paused 0')); age(f('state.txt'), 0); };
+  const T = async (name, args) => { writeMade(false); return tool(name, args); };
+  // the pretend game itself first: it must know the grammar of zz_game_thread.lua, or the checks below prove nothing
+  const fakeMem = { flags: new Map(), file: n => f(n) };
+  const g = c => gameThreadAnswer(c, {}, fakeMem);
+  check('the pretend game answers like the controller\'s script: other commands as before; RunTree from the controller; a tree as the Sim with exactly four parameters, with or without a GUID, otherwise unknown; the flags of a Sim kept',
+    g('Push|4|1|0|97') === 'pong (game thread)' && g('SetGlob|Speed|2') === 'pong (game thread)'
+    && g('RunTree|Wants - Refresh All - Recalc|4|0|0|0|0') === 'RunTree Wants - Refresh All - Recalc on 4 -> ok true'
+    && g('RunTreeInSim|Selectable: Set|4|4|0|0|0') === 'RunTreeInSim Selectable: Set as 4 -> ok; in sim: 1|4|true'
+    && g('RunTreeInSim|Cure Vampirism|4|0|0|0|0|2411682807') === 'RunTreeInSim Cure Vampirism as 4 -> ok; in sim: 1|4|true'
+    && g('RunTreeInSim|Selectable: Set|4|4') === 'unknown command' && g('RunTreeInSim|Cure Vampirism|4|0|0|0|0|2411682807|9') === 'unknown command'
+    && g('GetPFlag|4|Vampire') === 'GetPFlag Vampire (1) of 4 -> false' && g('SetPFlag|4|Vampire|1') === 'SetPFlag Vampire (1) of 4 := 1 -> ok, now 1' && g('GetPFlag|4|Vampire') === 'GetPFlag Vampire (1) of 4 -> true',
+    [g('Push|4|1|0|97'), g('RunTreeInSim|Selectable: Set|4|4|0|0|0'), g('RunTreeInSim|Selectable: Set|4|4'), g('GetPFlag|4|Vampire')].join(' ; '));
+  writeMade(false);
+  gameOn();
+  start({ SIMS2_ALLOW_GAME_FUNCTIONS: '1' });
+  await tool('get_game_state');
+  game.ran.length = 0;
+  const uGhost = [];
+  for (const action of ['make_selectable', 'move_in', 'make_unselectable']) uGhost.push(await T('cheat_sim', { action, sim_id: GHOST }));
+  check('make_selectable, move_in, make_unselectable for a technical NPC (Person Type 1) -> refused by the server before anything is sent', uGhost.every(isErr) && uGhost.every(r => /technical NPC/.test(text(r))) && game.ran.length === 0, brief(text(uGhost[0]), 170));
+  game.ran.length = 0;
+  const uVis = st(await T('cheat_sim', { action: 'make_selectable', sim_id: VIS }));
+  check('make_selectable for a visitor -> RunTreeInSim|Selectable: Set|visitor|visitor|0|0|0, answered from the Sim\'s context', !isErr(uVis) && uVis.ok === true && uVis.returned === 'true' && game.ran.map(a => a.command).join(' ; ') === `RunTreeInSim|Selectable: Set|${VIS}|${VIS}|0|0|0`, brief(text(uVis), 200) + '  commands: ' + brief(game.ran.map(a => a.command).join(' ; '), 160));
+  check('... the note says the Sim still belongs to another family until move_in', /another family/.test(uVis.note), brief(uVis.note, 170));
+  game.ran.length = 0;
+  const uMove = st(await T('cheat_sim', { action: 'move_in', sim_id: VIS }));
+  check('move_in for a visitor -> Selectable: Set, then Move In - Normal, each with four parameters (one was sent with one parameter: "unknown command" to the controller)', !isErr(uMove) && uMove.ok === true && game.ran.map(a => a.command).join(' ; ') === `RunTreeInSim|Selectable: Set|${VIS}|${VIS}|0|0|0 ; RunTreeInSim|Move In - Normal|${VIS}|0|0|0|0`, brief(game.ran.map(a => a.command).join(' ; '), 220));
+  game.ran.length = 0;
+  const uMember = await T('cheat_sim', { action: 'move_in', sim_id: SIM });
+  const uUnsel = await T('cheat_sim', { action: 'move_in', sim_id: UNS });
+  check('move_in for a member of the household, with or without a portrait -> refused, nothing sent (for the portrait: make_selectable)', isErr(uMember) && isErr(uUnsel) && /member of the household/.test(text(uMember)) && /make_selectable/.test(text(uUnsel)) && game.ran.length === 0, brief(text(uUnsel), 170));
+  game.ran.length = 0;
+  const uBack = st(await T('cheat_sim', { action: 'make_selectable', sim_id: UNS }));
+  const uAway = st(await T('cheat_sim', { action: 'make_unselectable', sim_id: SIM }));
+  check('make_selectable for a member without a portrait, make_unselectable for one with it -> Selectable: Set / Selectable: Unselect Sim on the Sim', !isErr(uBack) && uBack.ok === true && /portrait back/.test(uBack.note) && !isErr(uAway) && uAway.ok === true && game.ran.some(a => a.command === `RunTreeInSim|Selectable: Set|${UNS}|${UNS}|0|0|0`) && game.ran.some(a => a.command === `RunTreeInSim|Selectable: Unselect Sim|${SIM}|${SIM}|0|0|0`), brief(game.ran.map(a => a.command).join(' ; '), 220));
+  if (csAdult) {
+    game.ran.length = 0;
+    const A = csAdult.id;
+    const uZom = st(await T('cheat_sim', { action: 'become_zombie', sim_id: A }));
+    const uCure = st(await T('cheat_sim', { action: 'cure_zombie', sim_id: A }));
+    check('become_zombie -> SetPFlag Is Zombie 1, the flag read back true; cure_zombie -> 0, read back false', uZom.ok === true && uZom.isNow === true && uCure.ok === true && uCure.isNow === false && game.ran.some(a => a.command === `SetPFlag|${A}|Is Zombie|1`) && game.ran.some(a => a.command === `SetPFlag|${A}|Is Zombie|0`), brief(game.ran.map(a => a.command).join(' ; '), 220));
+    game.ran.length = 0;
+    const uPlant = st(await T('cheat_sim', { action: 'cure_plantsim', sim_id: A }));
+    check('cure_plantsim -> four steps with four parameters each (the first was sent with one parameter, the last with two and the GUID)', uPlant.ok === true && game.ran.map(a => a.command).join(' ; ') === [`RunTreeInSim|Plantsim - Disable Unused Motives for Plantsim|${A}|1|0|0|0`, `SetPFlag|${A}|Is Plantman|0`, `RunTreeInSim|Witch - Refresh Clothing and Skins|${A}|0|0|0|0`, `RunTreeInSim|Memory - Cure Plantmanism|${A}|${csAdult.neighborId}|${csAdult.neighborId}|0|0|${parseGuid('0x121405F9')}`, `GetPFlag|${A}|Is Plantman`].join(' ; '), brief(game.ran.map(a => a.command).join(' ; '), 320));
+  } else check('become / cure on an adult or elder -> every step with four parameters (skipped: the lot of the sample has no adult or elder)', true, 'skipped');
+  gameOn({ refuseInSim: [SIM] });	// the controller refuses a tree in the context of this Sim, as it does for a technical NPC
+  game.ran.length = 0;
+  const uRef = st(await T('run_game_function', { name: 'Age - Am I an Elder?', object_id: SIM, as_sim: true }));
+  check('a refusal by the controller before anything runs in the Sim\'s context is the note of the answer, and is not tried again', uRef.ok === false && /Refused by the controller in the game: technical NPC/.test(text(uRef)) && game.ran.filter(a => a.command.startsWith('RunTreeInSim|')).length === 1, brief(uRef.note, 200));
+  gameOn();
+  await stop();
+
+  console.log('=== V. threadError: an error of the controller\'s thread that is over is lastThreadError, not threadError ===');
+  fs.writeFileSync(f('thread_error.txt'), 'bridge\\game_thread\\zz_game_thread.lua:300: attempt to index a nil value\n'); age(f('thread_error.txt'), 600);
+  writeMade(false);
+  game.ran.length = 0;
+  start();	// a server that has just started: no command of the game thread answered yet
+  await tool('get_game_state');
+  const e1 = st(await T('bridge_status'));
+  check('an error ten minutes old and nothing answered yet: bridge_status asks the thread with a Ping; answered -> threadError null, the error as lastThreadError with recovered', e1.threadError === null && e1.lastThreadError && e1.lastThreadError.recovered === true && /attempt to index/.test(e1.lastThreadError.text) && e1.lastThreadError.ageSeconds >= 599 && game.ran.some(a => a.command === 'Ping'), brief(e1.lastThreadError, 220));
+  game.ran.length = 0;
+  const e2 = st(await T('bridge_status'));
+  check('... and is not asked again while no new error comes', e2.threadError === null && e2.lastThreadError.recovered === true && !game.ran.some(a => a.command === 'Ping'), brief(e2.lastThreadError, 160));
+  game.stop(); game = null;	// nobody answers now
+  fs.writeFileSync(f('thread_error.txt'), 'another one\n');
+  writeMade(false);
+  const e3 = await rpc('tools/call', { name: 'bridge_status', arguments: {} }, 30000);	// DumpObj (8 s) and the Ping (10 s) are waited for in full
+  const e3d = st(e3);
+  // DumpObj goes through the per-frame channel in any case (and is waited for in full when nobody answers): what must not be left is a command of the thread
+  check('a new error and nobody answering the Ping -> threadError with its text, its age and why nothing is known; lastThreadError without recovered', !e3.timeout && e3d.threadError && /another one/.test(e3d.threadError.text) && e3d.threadError.ageSeconds >= 10 && /not answered within 10 s/.test(e3d.threadError.note) && e3d.lastThreadError && e3d.lastThreadError.recovered !== true, brief(e3d.threadError || e3, 220));
+  check('... and the Ping nobody answered was taken back', empty('queue.txt'), JSON.stringify(content('queue.txt')));
+  gameOn();
+  fs.writeFileSync(f('thread_error.txt'), 'a third one\n');
+  writeMade(true);
+  game.ran.length = 0;
+  const e4 = st(await tool('bridge_status', {}));
+  check('the game paused: nothing is sent to the thread, the error is given as not known to be over', e4.threadError && /a third one/.test(e4.threadError.text) && /paused/.test(e4.threadError.note) && game.ran.every(a => a.command.startsWith('DumpObj')) && empty('queue.txt'), brief(e4.threadError, 220));
+  writeMade(false);
+  const e5ok = await tool('set_global', { name: 'Speed', value: 2 });
+  const e5 = st(await tool('bridge_status', {}));
+  game.ran.length = 0;
+  const e6 = st(await tool('bridge_status', {}));
+  check('a command of the game thread answered after the error -> recovered by that alone, and no Ping', !isErr(e5ok) && e5.threadError === null && e5.lastThreadError.recovered === true && e6.threadError === null && game.ran.every(a => a.command.startsWith('DumpObj')), brief(e5.lastThreadError, 200));
+  fs.unlinkSync(f('thread_error.txt'));
+  const e7 = st(await tool('bridge_status', {}));
+  check('no file -> null for both', e7.threadError === null && e7.lastThreadError === null);
   await stop();
 
   console.log(bad ? `(${bad} FAILED)` : '(all passed)');
