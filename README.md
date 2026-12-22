@@ -122,7 +122,7 @@ Then tell the model how you want it to play, in the system prompt of the client.
 | `get_sim_wants` | Live wants, fears, locked wants and the lifetime want of each household Sim, in English and in the game's language. Needs `read_wants.exe` (step 3 of the install). |
 | `get_sim_memories` | The memories of Sims: what happened, with whom, whether it was good or bad, and when — in English and in the game's language. By default live from the running game for the Sims it has loaded (with the moment they were read), and the last save with dates for the others. The live part needs `read_wants.exe` (step 3 of the install). |
 | `list_objects` | Objects of the lot with condition fields; filters by name, room, category, broken or dirty. The list is a snapshot; one older than 15 seconds is asked for again from the game by itself (`refreshed: true`), `refresh: false` reads it as it is. |
-| `get_object_actions` | Pie-menu interactions of an object or a Sim: the `action_id` to queue, its name, and `ages` — the stages of life the line is flagged for (the game refuses a Sim outside them) —, read from the game's files and from Downloads, custom content first, as the game does. Lines with `hidden: true` are not pie-menu entries but the internal parts of an interaction (a menu's choice, a state): their parent is queued instead, usually with `p0` = the chosen Sim. Comes with hints for what is easy to misread: a crib, a fridge and a bed where a baby or toddler is concerned, a puddle, a phone, a pet's dish (a Sim fills it, the pet eats). In safe mode the starred debug lines are left out even with `include_debug`. With `include_debug` come, on a Sim, the lines `Spawn.../<object>` that create Maxis's test objects next to the Sim (`spawnHint` lists them) where a mod makes that menu available — see [Cheats](#cheats-the-spawn-menu-and-the-mods). |
+| `get_object_actions` | Pie-menu interactions of an object or a Sim: the `action_id` to queue, its name, and `ages` — the stages of life the line is flagged for (the game refuses a Sim outside them) —, read from the game's files and from Downloads, custom content first, as the game does. Lines with `hidden: true` are not pie-menu entries but the internal parts of an interaction (a menu's choice, a state): their parent is queued instead, usually with `p0` = the chosen Sim. Comes with hints for what is easy to misread: a crib, a fridge and a bed where a baby or toddler is concerned, a puddle, a phone, a pet's dish (a Sim fills it, the pet eats). In safe mode the starred debug lines are left out even with `include_debug`. With `include_debug` come, on a Sim, the lines `Spawn.../<object>` that create Maxis's test objects next to the Sim (`spawnHint` lists them) where a mod makes that menu available — see [Cheats](#cheats-the-cheat-tools-the-spawn-menu-and-the-mods). |
 | `push_interaction` | Queues an interaction for a Sim. Works while the game runs unpaused; when the game refuses it because the Sim's stage of life is not among the line's `ages`, the error says so. For a baby or toddler the older Sim is the one who acts, with `p0` = the child's Sim id: on a crib `0` Put To Bed, on a fridge `10` Baby Bottle (a toddler) or `4` Feed Baby (a baby). After a push, `wait` and look at the Sim's `queue` and `currentInteraction`. In safe mode a starred debug line is refused. |
 | `cancel_interaction` | Cancels a waiting interaction of a Sim's queue. |
 | `cancel_current_interaction` | Stops an endless current interaction (sleeping, reading, swinging). |
@@ -241,17 +241,3 @@ So keep the game at a speed the model can keep up with, and let it read the stat
 MIT — see [LICENSE](LICENSE). Third-party software and sources of knowledge are listed in [THIRD_PARTY.md](THIRD_PARTY.md). This project is not affiliated with Electronic Arts.
 
 ---
-
-## Кратко по-русски
-
-**sims2-mcp** — MCP-сервер для The Sims 2 Legacy Collection: языковая модель в любом MCP-клиенте видит участок в реальном времени (нужды, настроение, навыки, желания и страхи симов, состояние дома) и аккуратно управляет симами активной семьи через обычные взаимодействия пи-меню. Гостей и NPC она не трогает.
-
-1. Установите [TS2-Extender](https://github.com/LazyDuchess/TS2-Extender) от LazyDuchess (в репозиторий он не входит).
-2. Нужны Windows 10/11 и Node.js 18+.
-3. Выполните `node tools\install-bridge.js`: он скопирует три Lua-скрипта в папку `Documents\EA Games\The Sims 2 Legacy\` и соберёт `Downloads\llm_bridge_controller.package` из штатного объекта вашей игры. `--dry-run` только показывает план, `--uninstall` убирает ровно то, что добавлено. Если игра установлена в нестандартенное место, задайте `SIMS2_GAME_ROOT`.
-4. Необязательно, для живых желаний: `tools\build-read-wants.cmd`.
-5. Подключите `mcp\server.js` в клиенте (примеры выше), запустите игру, загрузите семью и вызовите `bridge_status`.
-
-Безопасность: командами управляются только симы активной семьи; при закрытой игре или на паузе ничего не отправляется; команда, на которую игра не ответила, забирается обратно, и каждая команда несёт секунду, в которую записана, — старую игра сама не выполнит. `run_cheat` выполняет любую команду консоли — это на совести клиента и его промпта.
-
-Проверено на одной установке игры (версия exe 1.18.0.189) с русскими и английскими текстами. Лицензия MIT.

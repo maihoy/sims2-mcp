@@ -264,7 +264,7 @@ class Memories {
 
   // The memories of one Sim, oldest first, as of the last save of the neighborhood.
   // lang: 'ru' for the game's Russian texts (English where there are none), anything else for English.
-  // female: the texts written for a female owner where the game has them ("моя близкая подруга").
+  // female: the texts written for a female owner where the game has them (the Russian texts differ by the owner's sex).
   ofSim(nid, simGuid, lang, female) {
     const hood = this.open(nid, simGuid, lang);
     const guid = hood.byNid.get(nid);

@@ -440,7 +440,7 @@ class ActionCatalog {
   }
 
   // What a model misread in play (2026-12-21) about the object families whose menu is a semi-global: the
-  // numbers were read from the game's own tables and their BHAVs (NOTES.md, "Малыши и кроватки").
+  // numbers were read from the game's own tables and their BHAVs (NOTES.md, "Malyshi i krovatki": the babies and the cribs).
   _familyHint(semiGlobal) {
     if (!semiGlobal) return null;
     if (/fridge/i.test(semiGlobal)) {
