@@ -6,6 +6,13 @@
 // wins. A default replacement in Downloads overrides a Maxis object under the same key; it may bring only the
 // definition and leave the pie menu (TTAB/TTAs) to the game's own package. So one index remembers where every
 // object definition, TTAB, TTAs and GLOB was read last, and every answer comes from that.
+//
+// An object without a table of its own (index 0xFFFF) gets the pie menu of its OWN group (_menuOfGroup): in this
+// game every object group carries its family's menu, and Maxis used one semi-global name for dozens of groups
+// whose tables differ (found in play on 2026-12-23: by name, the lead tile of a two-tile tub was given a menu
+// without "Take Shower", while the game ran interaction 20 on it, which exists only in the table of its own
+// group). A group that holds no readable table at all (windows, sinks) gets the menu of the semi-global's hashed
+// group, as before.
 'use strict';
 
 const fs = require('fs');
@@ -90,6 +97,7 @@ class ActionCatalog {
     this.cache = new Map(); // guidUint32 -> result object
     this.nameCache = new Map(); // definition name -> result object (for objects whose run-time id is found nowhere)
     this.semiCache = new Map(); // semiGlobalName -> actions array
+    this.groupMenuCache = new Map(); // "group|<group>" or "local|<file>" -> the pie menu of an object group ({ rec, actions } | null)
     this.personCache = null;
     this.gameFiles = null;
     this.downloadFiles = null;
@@ -285,7 +293,7 @@ class ActionCatalog {
 
   async _buildIndex() {
     const started = Date.now();
-    const idx = { byGuid: new Map(), byName: new Map(), byGuidGame: new Map(), byNameGame: new Map(), byKey: new Map(), globByGroup: new Map(), local: new Map(), objdsByFile: new Map(), files: 0, unreadable: 0, definitions: 0, localDefinitions: 0, ms: 0 };
+    const idx = { byGuid: new Map(), byName: new Map(), byGuidGame: new Map(), byNameGame: new Map(), byKey: new Map(), globByGroup: new Map(), ttabsByGroup: new Map(), local: new Map(), objdsByFile: new Map(), files: 0, unreadable: 0, definitions: 0, localDefinitions: 0, ms: 0 };
     const files = this._allFiles();
     for (let i = 0; i < files.length; i++) {
       this._indexFile(idx, files[i]);
@@ -319,7 +327,14 @@ class ActionCatalog {
         } else if (r.type === TTAB || r.type === TTAS) {
           const rec = { file: f, group: r.group, inst: r.inst };
           if (r.group === LOCAL_GROUP) local.set(`${r.type}:${r.inst}`, rec);
-          else idx.byKey.set(`${r.type}:${r.group}:${r.inst}`, rec);
+          else {
+            idx.byKey.set(`${r.type}:${r.group}:${r.inst}`, rec);
+            // the pie menus a group holds, by instance: the menu an object without a table of its own reads
+            if (r.type === TTAB) {
+              if (!idx.ttabsByGroup.has(r.group)) idx.ttabsByGroup.set(r.group, new Map());
+              idx.ttabsByGroup.get(r.group).set(r.inst, rec); // a later file overrides the same table
+            }
+          }
         } else if (r.type === GLOB) {
           const rec = { file: f, group: r.group, inst: r.inst };
           if (r.group === LOCAL_GROUP) local.set(`${GLOB}`, rec);
@@ -415,14 +430,30 @@ class ActionCatalog {
         if (familyHint) result.hint = familyHint;
         return result;
       }
+      // No table of its own (index 0xFFFF, or the table it names is not in its group): in this game every object
+      // group carries its family's pie menu, and the game reads that one. Maxis used one semi-global name for
+      // dozens of groups whose tables differ: found by name, the lead tile of a two-tile tub got a menu without
+      // "Take Shower", while the game ran interaction 20 on it, which exists only in the table of its own group
+      // (seen in play on 2026-12-23).
+      const own = this._menuOfGroup(rec, idx);
+      if (own) {
+        result.actions = own.actions;
+        result.menuSource = this._label(own.rec.file);
+        result.menuGroup = hex8(rec.group);
+        result.menuInstance = `0x${own.rec.inst.toString(16).toUpperCase()}`;
+        result.note = `No table of its own (${!tb ? 'TTAB' : 'TTAs'} 0x${ttabInst.toString(16).toUpperCase()}): this is the pie menu of the object's own group (TTAB ${result.menuInstance} of group ${result.menuGroup}), the one the game reads for it.`;
+        const familyHint = this._familyHint(semiGlobal);
+        if (familyHint) result.hint = familyHint;
+        return result;
+      }
       const sg = semiGlobal ? this.lookupSemiGlobal(semiGlobal) : null;
       if (sg) {
         result.actions = sg.actions;
-        result.note = `Inherited TTAB ${sg.ttabInstance} from semi-global "${semiGlobal}" (${sg.source}, group ${sg.group}).`;
+        result.note = `Inherited TTAB ${sg.ttabInstance} from semi-global "${semiGlobal}" (${sg.source}, group ${sg.group}): the object's own group holds no readable pie menu.`;
         const familyHint = this._familyHint(semiGlobal);
         if (familyHint) result.hint = familyHint;
       } else {
-        result.note = `Object definition found, but ${!tb ? 'TTAB' : 'TTAs'} 0x${ttabInst.toString(16).toUpperCase()} is missing in group ${hex8(rec.group)} (may inherit semi-global interactions).`;
+        result.note = `Object definition found, but ${!tb ? 'TTAB' : 'TTAs'} 0x${ttabInst.toString(16).toUpperCase()} is missing in group ${hex8(rec.group)}, which holds no other pie menu (may inherit semi-global interactions).`;
       }
       return result;
     }
@@ -437,6 +468,30 @@ class ActionCatalog {
     const familyHint = this._familyHint(semiGlobal);
     if (familyHint) result.hint = familyHint;
     return result;
+  }
+
+  // The pie menu of an object's own group: its table with the lowest instance (the main one; 0x82, 0x83 ... are
+  // sub-menus), read where it was read last. null when the group has none that can be read. A package that keeps
+  // to the group 0xFFFFFFFF has that group to itself: its own tables.
+  _menuOfGroup(rec, idx) {
+    const local = rec.group === LOCAL_GROUP;
+    const key = local ? `local|${rec.file}` : `group|${rec.group}`;
+    if (this.groupMenuCache.has(key)) return this.groupMenuCache.get(key);
+    const own = local ? (idx.local.get(rec.file) || new Map()) : null;
+    const tables = local
+      ? [...own.entries()].filter(([k]) => k.startsWith(`${TTAB}:`)).map(([, r]) => r)
+      : [...(idx.ttabsByGroup.get(rec.group) || new Map()).values()];
+    tables.sort((a, b) => a.inst - b.inst);
+    let menu = null;
+    for (const tbRec of tables) {
+      const taRec = local ? own.get(`${TTAS}:${tbRec.inst}`) : idx.byKey.get(`${TTAS}:${rec.group}:${tbRec.inst}`);
+      const tb = this._body(tbRec, TTAB), ta = taRec ? this._body(taRec, TTAS) : null;
+      if (!tb || !ta) continue;
+      menu = { rec: tbRec, actions: this._extractActions(tb, ta, this._testIsGlobal(tbRec, rec.group, HIDE_MENU)) };
+      break;
+    }
+    this.groupMenuCache.set(key, menu);
+    return menu;
   }
 
   // What a model misread in play (2026-12-21) about the object families whose menu is a semi-global: the

@@ -180,7 +180,7 @@ catalog.warmUp();
 
 const SERVER_INFO = {
   name: 'sims2-mcp',
-  version: '0.6.1',
+  version: '0.6.2',
 };
 
 // The list of objects is a snapshot the game wrote when the lot was loaded or when somebody last asked for it.
@@ -269,7 +269,7 @@ const TOOLS = [
   },
   {
     name: 'get_object_actions',
-    description: 'Look up pie-menu interactions (action_id + English name) for an object or Sim from Sims 2 TTAB/TTAs tables (including PersonGlobals for Sims and semiGlobal fallback for CC objects). Provide either object_id (from list_objects) or guid (decimal or 0xHEX). The object list is refreshed when it is old, and once more if the object_id is still missing. Custom content counts before the game\'s own packages, as in the game (a default replacement wins; the pie menu may still come from the game\'s package). Every line comes with ages (the stages of life it is flagged for: baby, toddler, child, teen, adult, elder) and, for the animals, pets: the game refuses a push for a Sim outside them. Lines with hidden: true are not pie-menu entries (a choice of a menu, an internal state, the target Sim\'s part): push their parent instead, usually with p0 = the chosen Sim. Comes with "hint"/"hints" for the things a model tends to misread: a puddle (Mop Up; the rest is for pets), a dish (Clean Up), a phone (Call opens a menu on the player\'s screen), a crib and a fridge (how to put a baby or toddler to bed and to feed it), a bed (no babies or toddlers), a pet\'s dish (who fills it, who eats from it). In safe mode (SIMS2_SAFE_MODE) the debug lines are left out even with include_debug=true. With include_debug = true come, on a Sim, the lines "Spawn.../<object>" that create the game\'s test objects next to the Sim (spawnHint lists them) when a mod makes that menu available.',
+    description: 'Look up pie-menu interactions (action_id + English name) for an object or Sim from Sims 2 TTAB/TTAs tables (including PersonGlobals for Sims; an object without a table of its own gets the menu of its own group, a group without any the menu of its semi-global). Provide either object_id (from list_objects) or guid (decimal or 0xHEX). The object list is refreshed when it is old, and once more if the object_id is still missing. Custom content counts before the game\'s own packages, as in the game (a default replacement wins; the pie menu may still come from the game\'s package). Every line comes with ages (the stages of life it is flagged for: baby, toddler, child, teen, adult, elder) and, for the animals, pets: the game refuses a push for a Sim outside them. Lines with hidden: true are not pie-menu entries (a choice of a menu, an internal state, the target Sim\'s part): push their parent instead, usually with p0 = the chosen Sim. Comes with "hint"/"hints" for the things a model tends to misread: a puddle (Mop Up; the rest is for pets), a dish (Clean Up), a phone (Call opens a menu on the player\'s screen), a crib and a fridge (how to put a baby or toddler to bed and to feed it), a bed (no babies or toddlers), a pet\'s dish (who fills it, who eats from it). In safe mode (SIMS2_SAFE_MODE) the debug lines are left out even with include_debug=true. With include_debug = true come, on a Sim, the lines "Spawn.../<object>" that create the game\'s test objects next to the Sim (spawnHint lists them) when a mod makes that menu available.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1009,7 +1009,12 @@ async function handleTool(name, args = {}) {
         name: info.name,
         ...(info.guidHex ? { guidHex: info.guidHex } : {}),
         semiGlobal: info.semiGlobal,
+        ttabInstance: info.ttabInstance,
         source: info.source,
+        // where the pie menu comes from when not from the object's own package or table: the game's package for a
+        // default replacement, the object's own group for an object without a table of its own
+        ...(info.menuSource ? { menuSource: info.menuSource } : {}),
+        ...(info.menuGroup ? { menuGroup: info.menuGroup, menuInstance: info.menuInstance } : {}),
         ...(info.hint ? { hint: info.hint } : {}),
         ...(info.spawnHint ? { spawnHint: info.spawnHint } : {}),
         ...(info.note ? { note: info.note } : {}),

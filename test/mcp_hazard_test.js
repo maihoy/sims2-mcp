@@ -35,14 +35,16 @@ const check = (label, cond, detail) => { if (!cond) bad++; console.log(`  ${cond
 const brief = (o, n) => { const s = typeof o === 'string' ? o : JSON.stringify(o) ?? String(o); return s.length > n ? s.slice(0, n) + ' …' : s; };
 
 // ---------- A, B, C, D, F, G through the real server ----------
-let child, buf = '', nextId = 1, stderr = '', stopping = false;
+// child.errText: what this server wrote to stderr; child.stopping: its going away is the test's doing
+let child, buf = '', nextId = 1;
 const pending = new Map();
 function start(extraEnv) {
-  child = spawn(process.execPath, [path.join(mcpDir, 'server.js')], { env: { ...process.env, SIMS2_BRIDGE_DIR: tmp, ...(extraEnv || {}) }, stdio: ['pipe', 'pipe', 'pipe'] });
-  buf = ''; stderr = ''; stopping = false;
-  child.stderr.on('data', d => { stderr += String(d); });
-  child.on('exit', (code, sig) => { console.log(`  (server pid ${child.pid} went away: code ${code}, signal ${sig}${stopping ? ', expected' : ', UNEXPECTED'})` + (stderr.trim() ? '\n  stderr: ' + brief(stderr.trim(), 400) : '')); });
-  child.stdout.on('data', d => {
+  const me = child = spawn(process.execPath, [path.join(mcpDir, 'server.js')], { env: { ...process.env, SIMS2_BRIDGE_DIR: tmp, ...(extraEnv || {}) }, stdio: ['pipe', 'pipe', 'pipe'] });
+  buf = ''; me.errText = ''; me.stopping = false;
+  me.stderr.on('data', d => { me.errText += String(d); });
+  // bound to this server: a process the kill timer of stop() reaches may report after the next one was started
+  me.on('exit', (code, sig) => { console.log(`  (server pid ${me.pid} went away: code ${code}, signal ${sig}${me.stopping ? ', expected' : ', UNEXPECTED'})` + (me.errText.trim() ? '\n  stderr: ' + brief(me.errText.trim(), 400) : '')); });
+  me.stdout.on('data', d => {
     buf += String(d);
     let nl;
     while ((nl = buf.indexOf('\n')) !== -1) {
@@ -68,7 +70,7 @@ const text = res => res && res.result && res.result.content && res.result.conten
 const isErr = res => Boolean(res && res.result && res.result.isError);
 const stop = () => {
   const gone = child;	// captured here: the kill timer below must never reach a server started later
-  stopping = true;
+  gone.stopping = true;
   return new Promise(resolve => {
     gone.on('exit', resolve);
     gone.stdin.end();
@@ -148,7 +150,9 @@ console.log('=== A. leftovers from an earlier session are thrown away, not sent 
   const pausedGlob = await tool('set_global', { name: 'Speed', value: 1 });
   check('push_interaction -> "paused"', isErr(pausedPush) && /paused/.test(text(pausedPush)), brief(text(pausedPush), 120));
   check('set_global -> "paused"', isErr(pausedGlob) && /paused/.test(text(pausedGlob)), brief(text(pausedGlob), 120));
-  check('both at once', Date.now() - t < 1500, `${Date.now() - t} ms`);
+  // 3 seconds, as below: a server that has just started answers its first request after about a second, and a
+  // busy machine adds to that; what must not happen is waiting for the 25 seconds of a timeout
+  check('both at once', Date.now() - t < 3000, `${Date.now() - t} ms`);
   check('queue.txt empty', empty('queue.txt'));
   const ws = await tool('get_sim_wants', {});
   check('get_sim_wants while the game is "running": either read, or it says why (the reader\'s own reason, or that the reader is not built)', !isErr(ws) || /not running|Sims2EP9|not found/i.test(text(ws)), brief(text(ws), 160));
@@ -311,7 +315,7 @@ console.log('=== A. leftovers from an earlier session are thrown away, not sent 
   await stop();
   await new Promise(r => setTimeout(r, 200));
   check('and gone once the server left', empty('command.txt'), JSON.stringify(content('command.txt')));
-  check('stdout stayed pure JSON', stderr.trim() === '' || !/Error|throw/.test(stderr), stderr.trim() ? 'stderr: ' + brief(stderr.trim(), 200) : 'stderr empty');
+  check('stdout stayed pure JSON', child.errText.trim() === '' || !/Error|throw/.test(child.errText), child.errText.trim() ? 'stderr: ' + brief(child.errText.trim(), 200) : 'stderr empty');
 
   console.log('=== H. the server is killed outright while two commands wait: nobody can take them back, the game must refuse them ===');
   writeState(false, 0);
@@ -324,7 +328,7 @@ console.log('=== A. leftovers from an earlier session are thrown away, not sent 
   check('the per-frame command waits in command.txt with its stamp', /^@\d+\|Note\|left behind\s*$/.test(c1), JSON.stringify(c1));
   check('the game-thread command waits in queue.txt with its stamp', new RegExp(`^@\\d+\\|Push\\|${SIM}\\|${OBJ}\\|0\\s*$`).test(c2), JSON.stringify(c2));
   const killed = new Promise(resolve => child.on('exit', resolve));
-  stopping = true;
+  child.stopping = true;
   child.kill('SIGKILL');	// no handler runs: this is the one case the server cannot cover itself
   await killed;
   await sleep(200);

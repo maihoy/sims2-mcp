@@ -231,6 +231,25 @@ const check = (label, cond, detail) => { if (cond) passed++; else failed++; cons
   check('a fridge: feeding a child is 10 "Baby Bottle" / 4 "Feed Baby", and 15/16 are their hidden parts', /Fridge/.test(bottle.name || '') && lineOf(bottle, 10) && /Baby Bottle/.test(lineOf(bottle, 10).name) && lineOf(bottle, 10).hidden !== true && lineOf(bottle, 4) && lineOf(bottle, 4).hidden !== true && [15, 16].every(id => lineOf(bottle, id) && lineOf(bottle, id).hidden === true) && /Baby Bottle/.test(bottle.hint || '') && /Food Menu/.test(bottle.hint || ''), brief({ name: bottle.name, lines: [4, 10, 15, 16].map(id => { const a = lineOf(bottle, id); return a ? `${id}=${a.name.trim()}${a.hidden ? ' [hidden]' : ''}` : `${id}=?`; }) }, 200));
   const bed = dataOf(await tool('get_object_actions', { guid: '0x9BACC04F' }));
   check('a bed: the hint says that babies and toddlers cannot use it', /Bed/.test(bed.name || '') && /children and older/.test(bed.hint || '') && Array.isArray(bed.hints) && bed.hints.some(h => /crib/.test(h)), brief({ hint: bed.hint, hints: bed.hints }, 260));
+  // An object without a table of its own gets the pie menu of its OWN group, not of whichever group elsewhere
+  // carries the same semi-global name: in this game every object group carries its family's menu, and one name
+  // covers dozens of groups whose tables differ (found in play on 2026-12-23: by name, the lead tile of this
+  // two-tile tub got a menu without "Take Shower", while the game ran interaction 20 on it, which exists only in
+  // the table of its own group). So both tiles of the tub number alike, and the answer names the group.
+  const tubLead = dataOf(await tool('get_object_actions', { guid: '0xCC7614E9' }));   // ShowerTub - Colonial 0,1: index 0xFFFF
+  const tubTile = dataOf(await tool('get_object_actions', { guid: '0x4C7614EA' }));   // ShowerTub - Colonial 0,0: its own table
+  if (!Array.isArray(tubLead.actions) || !Array.isArray(tubTile.actions)) check('an object without a table of its own -> the pie menu of its own group (skipped: this installation has not the Colonial tub of EP9)', true, brief(tubLead.error || tubTile.error, 120));
+  else {
+    const named = (res, id, name) => { const a = lineOf(res, id); return Boolean(a) && String(a.name).trim() === name; };
+    const alike = [[9, 'Take Shower'], [14, 'Take Bubble Bath'], [20, 'Play With']].every(([id, name]) => named(tubLead, id, name) && named(tubTile, id, name));
+    check('an object without a table of its own -> the pie menu of its own group: both tiles of a tub number 9 Take Shower, 14 Take Bubble Bath and 20 Play With alike, and the answer names the group', /ShowerTub - Colonial 0,1/.test(tubLead.name || '') && tubLead.ttabInstance === '0xFFFF' && alike && tubLead.menuGroup === '0x7FAE8CC3' && tubLead.menuInstance === '0x80' && /own group/.test(tubLead.note || '') && !/Inherited TTAB/.test(tubLead.note || ''), brief({ name: tubLead.name, note: tubLead.note, lines: tubLead.actions.map(a => `${a.action_id}=${String(a.name).trim()}`).join(', ') }, 340));
+  }
+  // a group that holds no readable pie menu at all still gets the menu of the semi-global's group, and says so
+  const winObj = (dataOf(await tool('list_objects', { query: 'Window - Double Hung 0,0', refresh: false })).objects || [])[0];
+  if (winObj && winObj.guidHex) {
+    const win = dataOf(await tool('get_object_actions', { guid: winObj.guidHex }));
+    check('a group without any pie menu of its own (a window) -> still the menu of the semi-global\'s group, and the answer says so', Boolean(lineOf(win, 0)) && /Look Out/.test(String(lineOf(win, 0).name).trim()) && /Inherited TTAB/.test(win.note || ''), brief({ name: win.name, note: win.note, lines: (win.actions || []).map(a => `${a.action_id}=${String(a.name).trim()}`).join(', ') }, 220));
+  } else check('a group without any pie menu of its own -> the menu of the semi-global\'s group (skipped: no "Window - Double Hung 0,0" on the lot of the sample)', true, 'skipped');
   let care = null;
   if (person) {
     care = dataOf(await tool('get_object_actions', { object_id: person.id, include_debug: true, query: 'Toss In Air|Teach To|Cuddle With|Change Diaper|Peek' }));
